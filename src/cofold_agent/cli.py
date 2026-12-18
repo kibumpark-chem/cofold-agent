@@ -146,25 +146,31 @@ def _apply_overrides(payload: dict[str, Any], assignments: list[str]) -> dict[st
     return payload
 
 
-def _context(args: argparse.Namespace) -> ToolContext:
-    config = load_cluster_config(args.cluster_config, allow_missing=True)
-    if args.workspace:
-        from .paths import Workspace
+FALLBACK_WORKSPACE = Path(".cofold_workspace")
+"""Used when nothing is configured, so offline work needs no cluster config.
 
-        roots = [
-            path
-            for path in (
-                config.paths.af3_repo,
-                config.paths.orthopair_repo,
-                config.paths.default_msa_cache,
-            )
-            if path is not None
-        ]
-        workspace = Workspace(args.workspace, roots)
-        workspace.root.mkdir(parents=True, exist_ok=True)
-    else:
-        workspace = config.workspace()
-        workspace.root.mkdir(parents=True, exist_ok=True)
+A replay run or a dry run touches no cluster; refusing to start one because
+`paths.workspace` is unset would make the repo unverifiable on a laptop. A run
+that actually submits still needs a real workspace, and says so when it reaches
+the tool that needs it."""
+
+
+def _context(args: argparse.Namespace) -> ToolContext:
+    from .paths import Workspace
+
+    config = load_cluster_config(args.cluster_config, allow_missing=True)
+    roots = [
+        path
+        for path in (
+            config.paths.af3_repo,
+            config.paths.orthopair_repo,
+            config.paths.default_msa_cache,
+        )
+        if path is not None
+    ]
+    chosen = args.workspace or config.paths.workspace or FALLBACK_WORKSPACE
+    workspace = Workspace(chosen, roots)
+    workspace.root.mkdir(parents=True, exist_ok=True)
     mode = RunMode(args.run_mode) if args.run_mode else default_run_mode()
     return ToolContext(workspace=workspace, run_mode=mode, config=config)
 
@@ -318,7 +324,12 @@ def _evaluation(args: argparse.Namespace) -> int:
         cassette_dir=fixtures,
         references_dir=references,
     )
-    context = _context(args)
+    try:
+        context = _context(args)
+    except CofoldError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
     result = asyncio.run(
         run_harness(
             settings=settings, context=context, manifest=load_sequences(manifest), client=client

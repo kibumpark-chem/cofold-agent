@@ -21,3 +21,4 @@ venv/
 htmlcov/
 uv.lock
 eval/sequences/
+.cofold_workspace/

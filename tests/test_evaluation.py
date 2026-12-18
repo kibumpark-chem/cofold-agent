@@ -678,3 +678,61 @@ def test_the_cli_lists_targets(capsys):
     output = capsys.readouterr().out
     assert "groel_groes" in output
     assert "DECOY" in output
+
+
+def test_the_readme_quickstart_works_with_no_configuration(tmp_path, monkeypatch, capsys):
+    """The command the README puts at the top must run on a bare clone.
+
+    An offline replay touches no cluster, so refusing to start one because
+    `paths.workspace` is unset would make the repo unverifiable on a laptop.
+    This failed exactly that way once; it should not again.
+    """
+    from cofold_agent.cli import main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COFOLD_CLUSTER_CONFIG", raising=False)
+
+    code = main(
+        [
+            "eval",
+            "run",
+            "--mode",
+            "replay",
+            "--condition",
+            "default_af3",
+            "--condition",
+            "heuristic",
+            "--out",
+            "eval_report",
+        ]
+    )
+    assert code == 0, capsys.readouterr().err
+
+    report = tmp_path / "eval_report" / "report.md"
+    assert report.is_file()
+    assert "NOT A BENCHMARK" in report.read_text()
+    assert (tmp_path / "eval_report" / "results.csv").is_file()
+
+
+def test_a_fallback_workspace_is_created_rather_than_refused(tmp_path, monkeypatch):
+    from cofold_agent.cli import FALLBACK_WORKSPACE, main
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("COFOLD_CLUSTER_CONFIG", raising=False)
+    assert main(["eval", "targets"]) == 0
+
+    main(
+        [
+            "eval",
+            "run",
+            "--mode",
+            "replay",
+            "--condition",
+            "default_af3",
+            "--target",
+            "groel_groes",
+            "--out",
+            "out",
+        ]
+    )
+    assert (tmp_path / FALLBACK_WORKSPACE).is_dir()
