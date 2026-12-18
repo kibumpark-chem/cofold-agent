@@ -154,12 +154,41 @@ def test_masking_never_touches_the_query(msa: A3mMsa):
     assert len(columns) == 4
 
 
-def test_masked_columns_become_gaps_in_every_hit(msa: A3mMsa):
+def test_masked_columns_become_unknown_residues_in_every_hit(msa: A3mMsa):
+    # X, not a gap: masking says "unknown here", while a gap would assert the
+    # hit has no residue there, which is a different claim about the alignment.
     masked, columns = msa.mask_columns(0.5, seed=1)
     for row in masked.hits:
         projection = row.projection
         for column in columns:
-            assert projection[column] == "-"
+            assert projection[column] in ("X", "-")
+    assert any("X" in row.projection for row in masked.hits)
+
+
+def test_masking_leaves_existing_gaps_alone(msa: A3mMsa):
+    # hit_plain has a gap at column 2; there is nothing there to mask, and
+    # writing a residue would invent one.
+    masked, _ = msa.mask_columns(1.0, seed=1)
+    plain = {r.header: r for r in masked.hits}["hit_plain"]
+    assert plain.projection == "AB-DEFGH".replace("A", "X").replace("B", "X").replace(
+        "D", "X"
+    ).replace("E", "X").replace("F", "X").replace("G", "X").replace("H", "X")
+    assert plain.projection[2] == "-"
+
+
+def test_masking_keeps_the_alignment_rectangular_and_valid(msa: A3mMsa):
+    masked, _ = msa.mask_columns(0.5, seed=4)
+    masked.validate()
+    assert masked.n_columns == msa.n_columns
+    assert {row.n_columns for row in masked.rows} == {msa.n_columns}
+    assert masked.rows[0].sequence == msa.query.sequence, "row 0 untouched"
+
+
+def test_the_mask_character_must_be_a_match_character(msa: A3mMsa):
+    with pytest.raises(InvalidInputError, match="mask_char"):
+        msa.mask_columns(0.5, seed=1, mask_char="x")
+    with pytest.raises(InvalidInputError, match="mask_char"):
+        msa.mask_columns(0.5, seed=1, mask_char="XY")
 
 
 def test_masking_preserves_insertions_and_width(msa: A3mMsa):

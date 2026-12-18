@@ -171,7 +171,16 @@ def run_tool(name: str, raw_input: BaseModel | dict[str, Any], context: ToolCont
 
 
 def _load_builtin_tools() -> None:
-    from . import cache_slice, inspect_msa, score  # noqa: F401,PLC0415
+    from . import (  # noqa: F401,PLC0415
+        cache_slice,
+        inspect_msa,
+        orthopair_msa,
+        perturb_msa,
+        run_af3,
+        score,
+        slurm_monitor,
+        steered,
+    )
 
 
 _load_builtin_tools()

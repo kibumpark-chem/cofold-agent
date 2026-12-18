@@ -42,6 +42,15 @@ from ..types import ResidueRange
 GAP = "-"
 """Gap in a match column: occupies a column, contributes no residue."""
 
+MASK = "X"
+"""Unknown residue. What AFsample3-style column masking writes.
+
+Masking means "this position is unknown", which is what X encodes; AF3 maps
+it to the unknown-residue id. A gap would instead assert that the hit has no
+residue there, which is a different claim about the alignment and shifts the
+profile and deletion features the model reads.
+"""
+
 INSERT_GAP = "."
 """Insertion-column gap (a2m style). Occupies no match column, like lowercase."""
 
@@ -234,10 +243,14 @@ class A3mMsa:
         *,
         seed: int,
         per_row: bool = False,
+        mask_char: str = MASK,
     ) -> tuple[A3mMsa, tuple[int, ...]]:
         """AFsample3-style random column masking. The query is never touched.
 
-        Masked positions become gaps. With ``per_row=False`` (the default) one
+        Masked positions become ``mask_char`` (``X``, unknown residue) rather
+        than gaps, and the query row is never touched, so the alignment stays
+        rectangular and still satisfies AF3's requirement that the first record
+        equal the query. With ``per_row=False`` (the default) one
         set of columns is chosen and masked in every hit, which is what "column
         masking" means: the model loses those columns' coevolutionary signal
         entirely. With ``per_row=True`` each hit is masked independently, which
@@ -253,17 +266,22 @@ class A3mMsa:
         if n_masked == 0 or self.depth == 1:
             return self, ()
 
+        if len(mask_char) != 1 or not mask_char.isupper():
+            raise InvalidInputError(
+                f"mask_char must be a single uppercase residue letter, got {mask_char!r}; "
+                f"a lowercase character would become an insertion and break the alignment"
+            )
         rng = random.Random(seed)
         rows = [self.query]
         if per_row:
             for row in self.hits:
                 columns = rng.sample(range(width), n_masked)
-                rows.append(_mask_row(row, set(columns)))
+                rows.append(_mask_row(row, set(columns), mask_char))
             return A3mMsa(rows), ()
 
         columns = sorted(rng.sample(range(width), n_masked))
         column_set = set(columns)
-        rows.extend(_mask_row(row, column_set) for row in self.hits)
+        rows.extend(_mask_row(row, column_set, mask_char) for row in self.hits)
         return A3mMsa(rows), tuple(columns)
 
     def slice_columns(self, ranges: Sequence[ResidueRange]) -> A3mMsa:
@@ -314,13 +332,18 @@ class A3mMsa:
         return cls([A3mRow(header=header, sequence=sequence)])
 
 
-def _mask_row(row: A3mRow, columns: set[int]) -> A3mRow:
-    """Replace the given match columns of one row with gaps, keeping insertions."""
+def _mask_row(row: A3mRow, columns: set[int], mask_char: str = MASK) -> A3mRow:
+    """Mask the given match columns of one row, keeping its insertions.
+
+    A gap in a masked column is left as a gap: there is nothing there to mask,
+    and writing a residue would invent one.
+    """
     out: list[str] = []
     column = 0
     for char in row.sequence:
         if is_match_char(char):
-            out.append(GAP if column in columns else char)
+            masked = column in columns and char != GAP
+            out.append(mask_char if masked else char)
             column += 1
         else:
             out.append(char)

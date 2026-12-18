@@ -1,0 +1,442 @@
+"""Phase 1d tools: perturbation, AF3 input building, monitoring, steering."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from cofold_agent.adapters.af3fasta import Af3Fasta, CachedChain, cache_key
+from cofold_agent.errors import ErrorCode
+from cofold_agent.msa.a3m import A3mMsa, A3mRow, parse_a3m
+from cofold_agent.paths import Workspace
+from cofold_agent.runmode import RunMode
+from cofold_agent.tools import ToolContext, run_tool
+from cofold_agent.tools.run_af3 import (
+    assert_assemble_invariant,
+    build_prediction_name,
+    chain_id_for,
+)
+from cofold_agent.types import ChainKind, ChainSpec, TargetSpec
+
+QUERY = "ACDEFGHIKLMNPQRSTVWY"
+
+
+def alignment(n_hits: int = 30, seed: int = 0) -> A3mMsa:
+    import random
+
+    rng = random.Random(seed)
+    rows = [A3mRow(header="query", sequence=QUERY)]
+    for index in range(n_hits):
+        body = "".join(rng.choice("ACDEFGHIKLMNPQRSTVWY-") for _ in QUERY)
+        rows.append(A3mRow(header=f"sp|P{index}|X{index}_HUMAN x", sequence=body))
+    return A3mMsa(rows)
+
+
+@pytest.fixture
+def cache(tmp_path: Path) -> Path:
+    path = tmp_path / "cache"
+    path.mkdir()
+    Af3Fasta.write_cache_entry(
+        path,
+        CachedChain(
+            key=cache_key(ChainKind.PROTEIN, QUERY),
+            kind=ChainKind.PROTEIN,
+            sequence=QUERY,
+            label="TEST",
+            unpaired_msa=alignment(),
+        ),
+    )
+    return path
+
+
+@pytest.fixture
+def context(tmp_path: Path, cache: Path) -> ToolContext:
+    workspace = Workspace(tmp_path / "work", [cache])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    return ToolContext(workspace=workspace, run_mode=RunMode.DRY_RUN)
+
+
+# ========================================================== perturb_msa_afsample3
+def perturb(context: ToolContext, cache: Path, **kwargs):
+    payload = {
+        "cache_dir": str(cache),
+        "cache_key": cache_key(ChainKind.PROTEIN, QUERY),
+        "seed": 7,
+        **kwargs,
+    }
+    return run_tool("perturb_msa_afsample3", payload, context)
+
+
+def test_column_masking_writes_x_and_leaves_the_query_alone(context, cache):
+    result = perturb(context, cache, mode="column_mask", mask_fraction=0.4)
+    assert result.ok, result.error
+    variant = result.data.variants[0]
+
+    masked = parse_a3m(Path(variant.a3m_path).read_text())
+    assert masked.rows[0].sequence == QUERY, "row 0 is the untouched query"
+    assert any("X" in row.projection for row in masked.hits)
+    assert variant.masked_fraction_actual == pytest.approx(0.4, abs=0.05)
+    assert result.data.query_preserved
+
+
+def test_masking_keeps_the_alignment_rectangular(context, cache):
+    result = perturb(context, cache, mode="column_mask")
+    masked = parse_a3m(Path(result.data.variants[0].a3m_path).read_text())
+    masked.validate()
+    assert {row.n_columns for row in masked.rows} == {len(QUERY)}
+    assert masked.depth == alignment().depth, "masking changes residues, not rows"
+
+
+def test_masking_never_writes_a_gap_where_a_residue_was(context, cache):
+    result = perturb(context, cache, mode="column_mask", mask_fraction=1.0)
+    masked = parse_a3m(Path(result.data.variants[0].a3m_path).read_text())
+    original = alignment()
+    for before, after in zip(original.hits, masked.hits, strict=True):
+        for old, new in zip(before.projection, after.projection, strict=True):
+            if old == "-":
+                assert new == "-", "an existing gap stays a gap"
+            else:
+                assert new == "X", "a residue becomes unknown, not absent"
+
+
+def test_the_depth_ladder_produces_the_requested_rungs(context, cache):
+    result = perturb(context, cache, mode="depth_ladder", max_ali_ladder=[16, 8, 4])
+    depths = sorted(v.depth for v in result.data.variants)
+    assert depths == [4, 8, 16]
+    assert all(v.intervention.startswith("depth") for v in result.data.variants)
+
+
+def test_a_ladder_rung_deeper_than_the_alignment_is_skipped_with_a_warning(context, cache):
+    result = perturb(context, cache, mode="depth_ladder", max_ali_ladder=[512, 8])
+    assert [v.depth for v in result.data.variants] == [8]
+    assert any("not below" in w for w in result.data.warnings)
+
+
+def test_cluster_selection_groups_hits(context, cache):
+    result = perturb(context, cache, mode="cluster_select", cluster_identity=0.3, max_clusters=3)
+    assert result.ok, result.error
+    assert result.data.variants
+    assert all(v.cluster_size for v in result.data.variants)
+
+
+def test_perturbation_is_reproducible_from_the_seed(context, cache):
+    first = perturb(context, cache, mode="column_mask", seed=11)
+    second = perturb(context, cache, mode="column_mask", seed=11)
+    third = perturb(context, cache, mode="column_mask", seed=12)
+    read = lambda r: Path(r.data.variants[0].a3m_path).read_text()  # noqa: E731
+    assert read(first) == read(second)
+    assert read(first) != read(third)
+
+
+def test_the_fan_out_is_capped(context, cache):
+    # A full ladder times replicates is a lot of GPU time for one planner step.
+    result = perturb(context, cache, mode="combined", n_replicates=5, max_variants=3)
+    assert len(result.data.variants) == 3
+    assert result.data.truncated_to_max
+    assert any("max_variants" in w for w in result.data.warnings)
+
+
+def test_variants_are_written_as_reusable_cache_entries(context, cache):
+    result = perturb(context, cache, mode="column_mask")
+    variant = result.data.variants[0]
+    root = context.workspace.root / "msa_variant_caches" / variant.name
+    assert Af3Fasta.is_cache_dir(root)
+    assert Af3Fasta.has_entry(root, variant.cache_key)
+
+
+def test_perturbing_an_absent_entry_is_a_typed_error(context, cache):
+    result = perturb(context, cache, cache_key="protein_" + "a" * 20)
+    assert not result.ok
+    assert result.error.code is ErrorCode.NOT_FOUND
+
+
+# ==================================================================== run_af3_job
+def protein(label: str, sequence: str) -> ChainSpec:
+    return ChainSpec(kind=ChainKind.PROTEIN, label=label, sequence=sequence)
+
+
+def test_prediction_names_follow_the_agreed_pattern():
+    name = build_prediction_name("Rli1 Ctr86", "orthopair", {"a": 1})
+    target, intervention, digest = name.split("__")
+    assert target == "Rli1_Ctr86", "made filesystem-safe"
+    assert intervention == "orthopair"
+    assert len(digest) == 8
+
+
+def test_identical_inputs_give_the_same_name_and_different_ones_do_not():
+    first = build_prediction_name("t", "default", {"seeds": 1})
+    assert first == build_prediction_name("t", "default", {"seeds": 1})
+    assert first != build_prediction_name("t", "default", {"seeds": 2})
+    assert first != build_prediction_name("t", "mask40", {"seeds": 1})
+
+
+@pytest.mark.parametrize("index, expected", [(0, "A"), (25, "Z"), (26, "AA"), (27, "BA")])
+def test_chain_ids_follow_the_af3_convention(index: int, expected: str):
+    assert chain_id_for(index) == expected
+
+
+def test_the_assemble_invariant_is_enforced():
+    # jobs/assemble.py fills any missing field from the cache and exits if the
+    # chain is not there -- after the job has been queued and scheduled.
+    complete = {
+        "sequences": [
+            {
+                "protein": {
+                    "id": "A",
+                    "sequence": "ACD",
+                    "unpairedMsa": "",
+                    "pairedMsa": "",
+                    "templates": [],
+                }
+            }
+        ]
+    }
+    assert_assemble_invariant(complete)
+
+    for missing in ("unpairedMsa", "pairedMsa", "templates"):
+        broken = json.loads(json.dumps(complete))
+        del broken["sequences"][0]["protein"][missing]
+        with pytest.raises(Exception, match=missing):
+            assert_assemble_invariant(broken)
+
+
+def test_a_pipeline_sourced_chain_correctly_carries_none_of_them():
+    # Omitting all three is how a chain asks the pipeline to search or reuse,
+    # which is what makes monomer caching work at all. It must not be an error.
+    assert_assemble_invariant({"sequences": [{"protein": {"id": "A", "sequence": "ACD"}}]})
+
+
+def test_a_path_field_counts_as_supplying_that_channel():
+    document = {
+        "sequences": [
+            {
+                "protein": {
+                    "id": "A",
+                    "sequence": "ACD",
+                    "unpairedMsaPath": "/x.a3m",
+                    "pairedMsa": "",
+                    "templates": [],
+                }
+            }
+        ]
+    }
+    assert_assemble_invariant(document)
+
+
+def test_extra_af3_flags_fail_loudly_rather_than_being_ignored(context, tmp_path):
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    result = run_tool(
+        "run_af3_job",
+        {
+            "target": target.model_dump(mode="json"),
+            "out_dir": "runs",
+            "extra_af3_flags": ["--resolve_msa_overlaps=false"],
+        },
+        context,
+    )
+    assert not result.ok
+    assert result.error.code is ErrorCode.NOT_IMPLEMENTED
+    assert "upstream-patches" in result.error.message
+
+
+def test_custom_msas_are_row_align_verified(context, cache, tmp_path):
+    # Two chains with custom alignments of different depth: the invariant must
+    # catch it here, because AF3 would silently read mispaired rows.
+    shallow = tmp_path / "shallow.a3m"
+    shallow.write_text(">query\n" + QUERY + "\n>h\n" + "A" * len(QUERY) + "\n")
+    deep = tmp_path / "deep.a3m"
+    deep.write_text(
+        ">query\n" + QUERY + "\n" + "".join(f">h{i}\n{'C' * len(QUERY)}\n" for i in range(3))
+    )
+    workspace = Workspace(context.workspace.root, [*context.workspace.read_roots, tmp_path])
+    local = ToolContext(workspace=workspace, run_mode=RunMode.DRY_RUN, config=context.config)
+
+    target = TargetSpec(name="t", chains=(protein("A", QUERY), protein("B", QUERY)))
+    result = run_tool(
+        "run_af3_job",
+        {
+            "target": target.model_dump(mode="json"),
+            "out_dir": "runs",
+            "msa_sources": {
+                "A": {"kind": "a3m", "unpaired_a3m": str(shallow)},
+                "B": {"kind": "a3m", "unpaired_a3m": str(deep)},
+            },
+        },
+        local,
+    )
+    assert not result.ok
+    assert result.error.code is ErrorCode.INVARIANT_VIOLATION
+    assert "depth" in result.error.message
+
+
+def test_single_sequence_mode_sets_all_three_fields_empty(context):
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    result = run_tool(
+        "run_af3_job",
+        {
+            "target": target.model_dump(mode="json"),
+            "out_dir": "runs",
+            "msa_sources": {"A": {"kind": "none"}},
+        },
+        context,
+    )
+    # af3 itself is not installed in the test environment, so the CLI call
+    # fails; the JSON it built is still written and is what matters here.
+    document = (
+        json.loads(result.data.af3_json.read_text())
+        if result.ok
+        else json.loads((context.workspace.root / "runs").glob("*.json").__next__().read_text())
+    )
+    body = document["sequences"][0]["protein"]
+    assert body["unpairedMsa"] == "" and body["pairedMsa"] == "" and body["templates"] == []
+
+
+# =============================================================== monitor_slurm_job
+def make_results_folder(
+    root: Path, name: str, *, status: str, message: str, metrics: dict | None = None, log: str = ""
+) -> Path:
+    pipeline = root / "_pipeline"
+    for sub in ("state", "metrics", "logs"):
+        (pipeline / sub).mkdir(parents=True, exist_ok=True)
+    (pipeline / "state" / f"{name}.json").write_text(
+        json.dumps({"name": name, "gpu_job": "999", "tier": "standard"})
+    )
+    (pipeline / "state" / f"{name}.status").write_text(f"{status}\t1700000000\t{message}\n")
+    if metrics is not None:
+        (pipeline / "metrics" / f"{name}.json").write_text(json.dumps(metrics))
+    if log:
+        (pipeline / "logs" / f"{name}_999.log").write_text(log)
+    return root
+
+
+def test_a_finished_prediction_is_reported_from_its_metrics(tmp_path):
+    out = make_results_folder(
+        tmp_path / "res",
+        "pred",
+        status="DONE",
+        message="finished",
+        metrics={"ranking_score": 0.82, "iptm": 0.77, "model": "best_models/pred.cif"},
+    )
+    workspace = Workspace(tmp_path / "w", [out])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    context = ToolContext(workspace=workspace, run_mode=RunMode.REPLAY)
+
+    result = run_tool("monitor_slurm_job", {"out_dir": str(out)}, context)
+    assert result.ok, result.error
+    status = result.data.predictions[0]
+    assert status.state == "DONE"
+    assert status.ranking_score == 0.82
+    assert result.data.n_done == 1
+    assert not result.data.scheduler_queried, "no scheduler call was needed"
+
+
+def test_a_failure_is_classified_from_the_log(tmp_path):
+    out = make_results_folder(
+        tmp_path / "res",
+        "pred",
+        status="FAILED",
+        message="AlphaFold 3 stopped",
+        log="jax RESOURCE_EXHAUSTED: Out of memory while trying to allocate",
+    )
+    workspace = Workspace(tmp_path / "w", [out])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    context = ToolContext(workspace=workspace, run_mode=RunMode.REPLAY)
+
+    result = run_tool("monitor_slurm_job", {"out_dir": str(out)}, context)
+    status = result.data.predictions[0]
+    assert status.state == "FAILED"
+    assert status.failure.value == "OOM"
+    assert status.suggested_recovery.value == "ESCALATE_GPU_TIER"
+    assert "RESOURCE_EXHAUSTED" in status.log_tail
+
+
+def test_replay_mode_never_touches_the_scheduler(tmp_path):
+    out = make_results_folder(tmp_path / "res", "p", status="RUNNING", message="on GPU")
+    workspace = Workspace(tmp_path / "w", [out])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    context = ToolContext(workspace=workspace, run_mode=RunMode.REPLAY)
+    result = run_tool("monitor_slurm_job", {"out_dir": str(out)}, context)
+    assert not result.data.scheduler_queried
+    assert "does not touch the scheduler" in result.data.rate_limit_note
+
+
+def test_a_folder_that_is_not_a_results_folder_is_a_typed_error(tmp_path):
+    workspace = Workspace(tmp_path / "w")
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    context = ToolContext(workspace=workspace, run_mode=RunMode.REPLAY)
+    result = run_tool("monitor_slurm_job", {"out_dir": str(workspace.root)}, context)
+    assert not result.ok
+    assert result.error.code is ErrorCode.NOT_FOUND
+
+
+# ============================================================== run_steered_cofold
+def test_probing_reports_availability_without_running(context):
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    result = run_tool(
+        "run_steered_cofold",
+        {"target": target.model_dump(mode="json"), "out_dir": "steer", "probe_only": True},
+        context,
+    )
+    assert result.ok, result.error
+    assert result.data.backend == "boltz_potentials"
+    assert not result.data.ran
+
+
+def test_an_unimplemented_backend_says_so_with_a_hint(context):
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    for backend in ("boltz_fk", "af3_red", "af3_guided"):
+        result = run_tool(
+            "run_steered_cofold",
+            {
+                "target": target.model_dump(mode="json"),
+                "out_dir": "steer",
+                "backend": backend,
+                "probe_only": True,
+            },
+            context,
+        )
+        assert result.ok
+        assert not result.data.availability.available
+        assert result.data.availability.install_hint
+
+
+def test_an_unknown_backend_names_the_registered_ones(context):
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    result = run_tool(
+        "run_steered_cofold",
+        {"target": target.model_dump(mode="json"), "out_dir": "s", "backend": "magic"},
+        context,
+    )
+    assert not result.ok
+    assert result.error.code is ErrorCode.MISSING_DEPENDENCY
+    assert "boltz_potentials" in result.error.message
+
+
+def test_boltz_input_is_built_with_constraints(context, monkeypatch):
+    from cofold_agent.tools import steered
+
+    monkeypatch.setattr(
+        steered.BoltzPotentials,
+        "available",
+        lambda self: steered.AvailabilityReport(backend=self.name, available=True, version="x"),
+    )
+    target = TargetSpec(name="t", chains=(protein("A", QUERY), protein("B", QUERY)))
+    result = run_tool(
+        "run_steered_cofold",
+        {
+            "target": target.model_dump(mode="json"),
+            "out_dir": "steer",
+            "contact_constraints": [
+                {"chain_a": "A", "residue_a": 5, "chain_b": "B", "residue_b": 9}
+            ],
+            "dry_run": True,
+        },
+        context,
+    )
+    assert result.ok, result.error
+    text = Path(result.data.input_path).read_text()
+    assert "constraints:" in text and "contact:" in text
+    assert "[A, 5]" in text and "[B, 9]" in text
+    assert not result.data.ran, "dry run prepares input but does not sample"

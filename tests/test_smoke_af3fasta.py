@@ -22,6 +22,7 @@ It submits nothing: ``af3 check`` plans and exits.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -321,3 +322,100 @@ def test_real_contacting_chains_agree_across_metrics(context: ToolContext, resul
     grazing = [p for p in result.data.pairs if not p.clia]
     for scores in grazing:
         assert scores.ilis == 0.0, f"{scores.chains}: iLIS without any contact"
+
+
+# ----------------------------------------------- the whole Layer 1 chain, end to end
+def test_run_af3_job_builds_and_plans_from_real_cached_chains(
+    context: ToolContext, external_cache: Path, results_dir: Path, af3_repo: Path | None
+):
+    """cache -> AF3 JSON -> `af3 check`, through the registered tool."""
+    if af3_repo is None or not (af3_repo / "af3").is_file():
+        pytest.skip(f"set {REPO_ENV} to a checkout with an af3 launcher")
+
+    entries = [e for e in Af3Fasta.list_entries(external_cache) if e.complete][:2]
+    if len(entries) < 2:
+        pytest.skip("need two finished cache entries")
+    chains = [
+        Af3Fasta.read_cache_entry(external_cache, entry.key, load_msas=False) for entry in entries
+    ]
+
+    from cofold_agent.config import ClusterPaths
+
+    workspace = context.workspace.with_read_root(results_dir)
+    local = ToolContext(
+        workspace=workspace,
+        run_mode=context.run_mode,
+        config=context.config.model_copy(
+            update={"paths": ClusterPaths(af3_repo=af3_repo, workspace=workspace.root)}
+        ),
+    )
+
+    target = {
+        "name": "smoke_pair",
+        "chains": [
+            {"kind": "protein", "label": chain.label or f"c{i}", "sequence": chain.sequence}
+            for i, chain in enumerate(chains)
+        ],
+    }
+    result = run_tool(
+        "run_af3_job",
+        {
+            "target": target,
+            "intervention": "smoke",
+            "out_dir": "af3_runs",
+            "dry_run": True,
+            "msa_from": [str(results_dir)],
+        },
+        local,
+    )
+    assert result.ok, result.error
+    data = result.data
+
+    # The name is the agreed pattern, so a later attempt cannot collide.
+    target_part, intervention, digest = data.prediction_name.split("__")
+    assert intervention == "smoke" and len(digest) == 8
+
+    document = json.loads(Path(data.af3_json).read_text())
+    assert document["dialect"] == "alphafold3"
+    assert len(document["sequences"]) == 2
+
+    # af3 planned it without submitting, and recognised both chains as searched.
+    assert data.exit_code == 0, data.stderr_tail
+    assert data.plan.tokens and data.plan.tokens > 0
+    assert data.plan.msa_to_search == 0, f"af3 would still search:\n{data.plan.raw}"
+    assert data.plan.tier
+
+
+def test_perturbation_of_a_real_alignment_stays_valid(context: ToolContext, external_cache: Path):
+    """AFsample3 masking and the depth ladder, on a real multi-thousand-row MSA."""
+    entries = [e for e in Af3Fasta.list_entries(external_cache) if e.complete]
+    if not entries:
+        pytest.skip("no finished cache entries")
+    key = entries[0].key
+
+    result = run_tool(
+        "perturb_msa_afsample3",
+        {
+            "cache_dir": str(external_cache),
+            "cache_key": key,
+            "mode": "column_mask",
+            "mask_fraction": 0.4,
+            "seed": 3,
+        },
+        context,
+    )
+    assert result.ok, result.error
+    variant = result.data.variants[0]
+
+    from cofold_agent.msa.a3m import parse_a3m
+
+    original = Af3Fasta.read_cache_entry(external_cache, key).unpaired_msa
+    masked = parse_a3m(Path(variant.a3m_path).read_text())
+
+    # Rectangular, same shape, query untouched -- the three things AF3 checks.
+    masked.validate()
+    assert masked.depth == original.depth
+    assert masked.n_columns == original.n_columns
+    assert masked.rows[0].sequence == original.rows[0].sequence
+    assert variant.masked_fraction_actual == pytest.approx(0.4, abs=0.02)
+    assert any("X" in row.projection for row in masked.hits)

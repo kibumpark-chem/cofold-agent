@@ -1,0 +1,204 @@
+"""``cofold`` — the command line, generated from the tool registry.
+
+Every tool is exposed by the same mechanism that exposes it to Python and to
+MCP: its name, its Pydantic input model and its output model. Nothing here
+restates a tool's arguments, so a tool cannot drift out of sync with its own
+command.
+
+Output is the serialised :class:`~cofold_agent.types.ToolResult` — the same
+object the Python API returns — so a failure is a typed error in the JSON
+rather than a traceback on stderr, and the exit code says which it was.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .config import ENV_VAR, load_cluster_config
+from .errors import CofoldError
+from .runmode import RunMode, default_run_mode
+from .tools import TOOL_REGISTRY, ToolContext, run_tool
+
+EXIT_OK = 0
+EXIT_TOOL_FAILED = 1
+EXIT_USAGE = 2
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="cofold",
+        description=(
+            "Diagnose, run, steer and verify protein complex structure predictions. "
+            "Every subcommand takes its arguments as JSON validated against the tool's "
+            "own schema."
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"cofold-agent {__version__}")
+    parser.add_argument(
+        "--cluster-config",
+        metavar="PATH",
+        help=f"site configuration (default: ${ENV_VAR}, ./cofold.cluster.toml, "
+        f"~/.config/cofold-agent/cluster.toml)",
+    )
+    parser.add_argument(
+        "--workspace",
+        metavar="DIR",
+        help="override the workspace from the cluster config",
+    )
+    parser.add_argument(
+        "--run-mode",
+        choices=[mode.value for mode in RunMode],
+        help="default: $COFOLD_RUN_MODE, else dry_run",
+    )
+
+    sub = parser.add_subparsers(dest="command", metavar="COMMAND")
+
+    listing = sub.add_parser("tools", help="list the registered tools")
+    listing.add_argument("--json", action="store_true", help="machine-readable output")
+
+    schema = sub.add_parser("schema", help="print a tool's input and output JSON schema")
+    schema.add_argument("tool", help="tool name")
+
+    describe = sub.add_parser("config", help="show the resolved cluster configuration")
+    describe.add_argument("--json", action="store_true")
+
+    for name, spec in sorted(TOOL_REGISTRY.items()):
+        tool = sub.add_parser(name, help=spec.summary, description=spec.summary)
+        tool.add_argument(
+            "--input",
+            metavar="JSON",
+            help="tool input as a JSON object, or @path to read it from a file, or - to read stdin",
+        )
+        tool.add_argument(
+            "--set",
+            action="append",
+            default=[],
+            metavar="KEY=VALUE",
+            help="set one field; VALUE is parsed as JSON when possible. Repeatable.",
+        )
+        tool.add_argument("--compact", action="store_true", help="single-line JSON output")
+
+    return parser
+
+
+def _load_input(raw: str | None) -> dict[str, Any]:
+    if raw is None:
+        return {}
+    if raw == "-":
+        text = sys.stdin.read()
+    elif raw.startswith("@"):
+        text = Path(raw[1:]).expanduser().read_text()
+    else:
+        text = raw
+    text = text.strip()
+    if not text:
+        return {}
+    document = json.loads(text)
+    if not isinstance(document, dict):
+        raise ValueError("tool input must be a JSON object")
+    return document
+
+
+def _apply_overrides(payload: dict[str, Any], assignments: list[str]) -> dict[str, Any]:
+    """Apply ``--set key=value``, with dotted keys for nested fields."""
+    for assignment in assignments:
+        if "=" not in assignment:
+            raise ValueError(f"--set expects KEY=VALUE, got {assignment!r}")
+        key, raw_value = assignment.split("=", 1)
+        try:
+            value: Any = json.loads(raw_value)
+        except json.JSONDecodeError:
+            value = raw_value
+        target = payload
+        parts = key.split(".")
+        for part in parts[:-1]:
+            target = target.setdefault(part, {})
+        target[parts[-1]] = value
+    return payload
+
+
+def _context(args: argparse.Namespace) -> ToolContext:
+    config = load_cluster_config(args.cluster_config, allow_missing=True)
+    if args.workspace:
+        from .paths import Workspace
+
+        roots = [
+            path
+            for path in (
+                config.paths.af3_repo,
+                config.paths.orthopair_repo,
+                config.paths.default_msa_cache,
+            )
+            if path is not None
+        ]
+        workspace = Workspace(args.workspace, roots)
+        workspace.root.mkdir(parents=True, exist_ok=True)
+    else:
+        workspace = config.workspace()
+        workspace.root.mkdir(parents=True, exist_ok=True)
+    mode = RunMode(args.run_mode) if args.run_mode else default_run_mode()
+    return ToolContext(workspace=workspace, run_mode=mode, config=config)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    if not args.command:
+        parser.print_help()
+        return EXIT_USAGE
+
+    if args.command == "tools":
+        if args.json:
+            print(json.dumps([spec.describe() for spec in TOOL_REGISTRY.values()], indent=2))
+        else:
+            width = max(len(name) for name in TOOL_REGISTRY)
+            for name, spec in sorted(TOOL_REGISTRY.items()):
+                print(f"{name:<{width}}  {spec.summary}")
+        return EXIT_OK
+
+    if args.command == "schema":
+        spec = TOOL_REGISTRY.get(args.tool)
+        if spec is None:
+            print(
+                f"unknown tool {args.tool!r}; registered: {', '.join(sorted(TOOL_REGISTRY))}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        print(json.dumps(spec.describe(), indent=2))
+        return EXIT_OK
+
+    if args.command == "config":
+        try:
+            config = load_cluster_config(args.cluster_config, allow_missing=True)
+        except CofoldError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        payload = config.model_dump(mode="json")
+        try:
+            payload["gpu_tiers"] = [tier.model_dump(mode="json") for tier in config.gpu_tiers()]
+        except CofoldError as exc:
+            payload["gpu_tiers_error"] = str(exc)
+        print(json.dumps(payload, indent=2))
+        return EXIT_OK
+
+    try:
+        payload = _apply_overrides(_load_input(args.input), args.set)
+        context = _context(args)
+    except (CofoldError, ValueError, OSError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    result = run_tool(args.command, payload, context)
+    indent = None if args.compact else 2
+    print(result.model_dump_json(indent=indent))
+    return EXIT_OK if result.ok else EXIT_TOOL_FAILED
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

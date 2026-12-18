@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from .a3m import GAP, A3mMsa, A3mRow, match_columns, parse_a3m
+from .a3m import GAP, MASK, A3mMsa, A3mRow, match_columns, parse_a3m
 from .rowalign import ChainAlignment, ComposeReport, StackMode, compose
 
 __all__ = [
     "GAP",
+    "MASK",
     "A3mMsa",
     "A3mRow",
     "ChainAlignment",
