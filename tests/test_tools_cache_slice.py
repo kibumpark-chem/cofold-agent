@@ -136,20 +136,43 @@ def test_paired_msa_can_be_excluded(context, external_cache):
 
 
 # ------------------------------------------------------------- over-cropping guardrail
-@pytest.mark.parametrize("ranges", ["1-2", "1-1"])
-def test_degenerate_chops_are_refused(context, external_cache, ranges: str):
+@pytest.mark.parametrize("ranges", ["1-2", "1-9"])
+def test_chops_below_the_absolute_floor_are_refused(context, external_cache, ranges: str):
     result = slice_call(context, external_cache, ranges=ranges)
     assert not result.ok
     assert result.error.code is ErrorCode.INVALID_INPUT
-    assert "guardrail" in result.error.message
+    assert "below the floor" in result.error.message
 
 
-def test_the_guardrail_can_be_lowered_deliberately(context, external_cache):
-    result = slice_call(
-        context, external_cache, ranges="1-5", min_kept_residues=5, min_kept_fraction=0.0
-    )
+def test_the_absolute_floor_can_be_lowered_for_a_peptide(context, external_cache):
+    result = slice_call(context, external_cache, ranges="1-5", min_kept_residues=5)
     assert result.ok, result.error
     assert result.data.n_residues == 5
+
+
+def test_a_small_fraction_warns_but_is_allowed(context, external_cache):
+    # 10 of 30 residues is 33%; force the warning threshold instead.
+    result = slice_call(context, external_cache, ranges="1-10", warn_kept_fraction=0.5)
+    assert result.ok, result.error
+    assert result.data.kept_fraction == pytest.approx(10 / 30)
+    assert result.data.warnings
+    assert "only 10 residues remain" in result.data.warnings[0]
+    assert "BSA, contacts, cLIA, iLIS" in result.data.warnings[0]
+
+
+def test_a_small_domain_of_a_large_protein_is_not_blocked(context, external_cache):
+    # The point of not hard-refusing on fraction: 5% of a 3,000-residue protein
+    # is 150 residues, which would block an ordinary domain or a SLiM screen.
+    # Here 10 of 30 is 33%, clear of the warning threshold and never a refusal.
+    result = slice_call(context, external_cache, ranges="1-10")
+    assert result.ok, result.error
+    assert result.data.n_residues == 10
+    assert result.data.kept_fraction == pytest.approx(1 / 3)
+
+
+def test_a_generous_chop_warns_about_nothing(context, external_cache):
+    result = slice_call(context, external_cache, ranges="1-25")
+    assert result.ok and result.data.warnings == ()
 
 
 def test_a_chop_past_the_end_is_refused(context, external_cache):

@@ -32,6 +32,8 @@ import pytest
 from cofold_agent.adapters.af3fasta import Af3Fasta, cache_key
 from cofold_agent.paths import Workspace
 from cofold_agent.runmode import RunMode
+from cofold_agent.scoring.confidences import read_confidences
+from cofold_agent.structure.cif import parse_cif
 from cofold_agent.tools import ToolContext, run_tool
 
 RESULTS_ENV = "COFOLD_SMOKE_RESULTS_DIR"
@@ -200,3 +202,122 @@ def test_af3_check_plans_from_our_cache_without_submitting(
     assert "0 to search" in stdout, f"af3 would still search:\n{stdout}"
     assert "nothing was submitted" in stdout
     assert not out_dir.exists(), "check must not create the results folder"
+
+
+# --------------------------------------------------------------- scoring real output
+def _finished_prediction(results_dir: Path) -> tuple[Path, Path, Path]:
+    """A completed prediction's model, confidences and summary, or skip."""
+    for model in sorted(results_dir.glob("*/*_model.cif")):
+        stem = model.name[: -len("_model.cif")]
+        confidences = model.parent / f"{stem}_confidences.json"
+        summary = model.parent / f"{stem}_summary_confidences.json"
+        if confidences.is_file() and summary.is_file():
+            return model, confidences, summary
+    pytest.skip(f"no finished prediction with confidences under {results_dir}")
+
+
+def test_scoring_parses_real_af3_output_end_to_end(context: ToolContext, results_dir: Path):
+    model, confidences, summary = _finished_prediction(results_dir)
+    workspace = context.workspace.with_read_root(results_dir)
+    scoring_context = ToolContext(
+        workspace=workspace, run_mode=context.run_mode, config=context.config
+    )
+
+    structure = parse_cif(model)
+    confidence_data = read_confidences(confidences)
+
+    # The token arrays must line up with the structure, or every PAE lookup is
+    # off by however many tokens the mismatch is.
+    atoms = structure.map_tokens(confidence_data.token_chain_ids, confidence_data.token_res_ids)
+    unmatched = int((atoms < 0).sum())
+    assert unmatched == 0, f"{unmatched} of {len(atoms)} tokens found no atom"
+    assert set(confidence_data.chains) <= set(structure.chains)
+
+    chains = list(confidence_data.chains)
+    assert len(chains) >= 2, "need a complex to score an interface"
+    pair = (chains[0], chains[1])
+
+    result = run_tool(
+        "score_complex_interface",
+        {
+            "structure": str(model),
+            "confidences": str(confidences),
+            "summary": str(summary),
+            "chain_pairs": [list(pair)],
+            "sasa_points": 200,
+            "max_physics_atoms": 40000,
+        },
+        scoring_context,
+    )
+    assert result.ok, result.error
+    report = result.data
+    scores = report.pair(*pair)
+    assert scores is not None
+
+    # Global numbers come straight from AF3's own summary.
+    assert report.global_scores.ptm is not None
+    assert report.global_scores.iptm is not None
+    assert 0.0 <= report.global_scores.mean_plddt <= 100.0
+
+    # Every score is a real number in range, not NaN and not missing.
+    for name in ("ipsae", "ipsae_forward", "ipsae_reverse", "lis", "clis", "ilis"):
+        value = getattr(scores, name)
+        assert value is not None, f"{name} was not computed"
+        assert 0.0 <= value <= 1.0, f"{name} out of range: {value}"
+        assert value == value, f"{name} is NaN"
+
+    assert scores.ipsae == max(scores.ipsae_forward, scores.ipsae_reverse)
+    assert scores.n_contacts is not None and scores.n_contacts >= 0
+    assert scores.buried_area_A2 is not None and scores.buried_area_A2 >= 0.0
+    assert scores.iptm is not None, "chain-pair ipTM came from the summary file"
+
+    # The honesty rules hold on real data too.
+    assert scores.n_hbonds is None
+    assert any("n_hbonds" in reason for reason in scores.unavailable)
+    assert report.provenance.pae_cutoff == 10.0, "AF3 convention"
+    assert report.provenance.protein_min_d0 == 2.0
+    assert report.provenance.structure_source == str(model)
+
+
+def test_real_contacting_chains_agree_across_metrics(context: ToolContext, results_dir: Path):
+    """A genuinely packed interface should satisfy every metric at once."""
+    model, confidences, summary = _finished_prediction(results_dir)
+    workspace = context.workspace.with_read_root(results_dir)
+    scoring_context = ToolContext(workspace=workspace, run_mode=context.run_mode)
+
+    confidence_data = read_confidences(confidences)
+    chains = list(confidence_data.chains)[:4]
+    pairs = [[a, b] for i, a in enumerate(chains) for b in chains[i + 1 :]]
+
+    result = run_tool(
+        "score_complex_interface",
+        {
+            "structure": str(model),
+            "confidences": str(confidences),
+            "summary": str(summary),
+            "chain_pairs": pairs,
+            "sasa_points": 100,
+            "max_physics_atoms": 40000,
+        },
+        scoring_context,
+    )
+    assert result.ok, result.error
+
+    # Some pairs in a ring-shaped complex are neighbours and some merely graze:
+    # one observed pair has atoms close enough to bury area while its closest
+    # Cb-Cb distance is still ~13 A. So the claim under test is agreement in the
+    # direction that is actually implied -- a residue-level contact must show up
+    # in every other measurement -- plus the existence of at least one real one.
+    packed = [p for p in result.data.pairs if p.clia and p.clia > 0]
+    assert packed, "none of the first four chains formed a residue-level interface"
+    for scores in packed:
+        assert scores.n_contacts > 0, f"{scores.chains}: cLIA without atomic contacts"
+        assert scores.buried_area_A2 > 0.0, f"{scores.chains}: cLIA but no buried area"
+        assert scores.ilis > 0.0, f"{scores.chains}: cLIA but iLIS is zero"
+        assert scores.lis > 0.0, f"{scores.chains}: cLIA but LIS is zero"
+
+    # And the converse direction is reported honestly rather than forced: a pair
+    # with no Cb contact reports cLIA 0 and iLIS 0 even when its PAE looks good.
+    grazing = [p for p in result.data.pairs if not p.clia]
+    for scores in grazing:
+        assert scores.ilis == 0.0, f"{scores.chains}: iLIS without any contact"

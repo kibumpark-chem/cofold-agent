@@ -57,10 +57,19 @@ class CacheSliceIn(BaseModel):
 
     include_paired: bool = True
     include_templates: bool = True
-    min_kept_fraction: float = Field(default=0.05, ge=0.0, le=1.0)
-    """Floor on kept residues as a fraction of the parent, against degenerate chops."""
     min_kept_residues: int = Field(default=10, ge=1)
-    """Absolute floor on kept residues."""
+    """Absolute floor on kept residues. Below this the chop is refused.
+
+    Lower it deliberately to screen a short peptide or SLiM."""
+    warn_kept_fraction: float = Field(default=0.05, ge=0.0, le=1.0)
+    """Kept fraction below which a warning is emitted. Not a refusal.
+
+    A fraction floor cannot be a hard limit: 5% of a 3,000-residue protein is
+    150 residues, which would block a perfectly ordinary 100-residue domain or a
+    25-residue SLiM screen. Aggressive cropping is a real way to inflate ipTM,
+    but catching it belongs to the Verifier gates in the agent layer, which can
+    see whether the interface survived (BSA, cLIA, iLIS) — something this tool
+    cannot know from the sequence alone."""
     min_template_mapped_residues: int = Field(default=5, ge=0)
     """Templates left with fewer mapped residues than this are dropped entirely."""
     write_cache_entry: bool = True
@@ -85,6 +94,9 @@ class CacheSliceOut(BaseModel):
     """1-based parent residue number for each 1-based position of the fragment."""
     n_residues: int
     n_parent_residues: int
+    kept_fraction: float = 1.0
+    warnings: tuple[str, ...] = ()
+    """Non-fatal concerns. An aggressive chop warns here; it is not refused."""
 
     unpaired_depth: int = 0
     paired_depth: int = 0
@@ -144,6 +156,7 @@ def cache_and_slice_features(payload: CacheSliceIn, context: ToolContext) -> Cac
             residue_map=tuple(range(1, len(parent.sequence) + 1)),
             n_residues=len(parent.sequence),
             n_parent_residues=len(parent.sequence),
+            kept_fraction=1.0,
             unpaired_depth=parent.unpaired_depth,
             paired_depth=parent.paired_depth,
             n_templates=len(parent.templates),
@@ -166,15 +179,25 @@ def cache_and_slice_features(payload: CacheSliceIn, context: ToolContext) -> Cac
         )
 
     kept = total_length(ranges)
-    if kept < payload.min_kept_residues or kept < payload.min_kept_fraction * parent_length:
+    if kept < payload.min_kept_residues:
         raise InvalidInputError(
-            f"chop {payload.ranges} keeps {kept} of {parent_length} residues "
-            f"({kept / parent_length:.1%}), below the guardrail of "
-            f"{payload.min_kept_residues} residues / {payload.min_kept_fraction:.0%}. "
-            f"Cropping this hard is how ipTM is gamed; raise the floor deliberately "
-            f"if the fragment really is this small.",
+            f"chop {payload.ranges} keeps only {kept} residue(s), below the floor of "
+            f"{payload.min_kept_residues}. Lower min_kept_residues deliberately if you "
+            f"really are screening a peptide this short.",
             kept=kept,
             parent_length=parent_length,
+            min_kept_residues=payload.min_kept_residues,
+        )
+
+    kept_fraction = kept / parent_length
+    warnings: list[str] = []
+    if kept_fraction < payload.warn_kept_fraction:
+        warnings.append(
+            f"chop keeps {kept} of {parent_length} residues ({kept_fraction:.1%}), below "
+            f"{payload.warn_kept_fraction:.0%} of the parent"
+            + (f"; only {kept} residues remain" if kept < 50 else "")
+            + ". Cropping hard can raise ipTM while the interface disappears, so judge the "
+            "result on interface evidence (BSA, contacts, cLIA, iLIS), not on ipTM."
         )
 
     sliced_sequence = "".join(parent.sequence[r.start - 1 : r.end] for r in ranges)
@@ -255,6 +278,8 @@ def cache_and_slice_features(payload: CacheSliceIn, context: ToolContext) -> Cac
         residue_map=residue_map,
         n_residues=len(sliced_sequence),
         n_parent_residues=parent_length,
+        kept_fraction=round(kept_fraction, 6),
+        warnings=tuple(warnings),
         unpaired_depth=unpaired.depth if unpaired else 0,
         paired_depth=paired.depth if paired else 0,
         n_templates=len(template_result.templates),
