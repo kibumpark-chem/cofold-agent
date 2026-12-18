@@ -45,10 +45,24 @@ from enum import Enum
 from pydantic import BaseModel, ConfigDict
 
 from ..errors import InvalidInputError, InvariantViolation
+from ..types import ChainKind
 from .a3m import A3mMsa, A3mRow, all_gap_row
+from .af3_compat import canonical_projection
 
 AF3_MSA_CROP_ROWS = 16384
-"""AF3's ``msa_crop_size`` default: the MSA is cropped to its first 16384 rows."""
+"""AF3's ``msa_crop_size`` default: the merged MSA is cropped to this many rows."""
+
+AF3_PAIRED_QUERY_ROWS = 1
+"""Rows AF3 puts in the paired block even when ``pairedMsa`` is empty.
+
+AF3 always adds the query to the paired block, and crops the unpaired MSA to
+``msa_crop_size - len(paired block)`` before merging the two. Reserving that
+row here means our alignment fits whole instead of losing its last row.
+"""
+
+DEFAULT_MAX_TOTAL_ROWS = AF3_MSA_CROP_ROWS - AF3_PAIRED_QUERY_ROWS
+"""Default depth budget for the alignments we emit, so merging stays inside
+AF3's crop with nothing dropped."""
 
 
 class StackMode(str, Enum):
@@ -82,9 +96,17 @@ class ChainAlignment:
     query: A3mRow
     paired_rows: tuple[A3mRow, ...] = ()
     deep_rows: tuple[A3mRow, ...] = field(default=())
+    kind: ChainKind = ChainKind.PROTEIN
+    """Selects AF3's residue-id map for the duplicate check."""
 
     @classmethod
-    def from_msas(cls, chain_id: str, paired: A3mMsa, deep: A3mMsa | None = None) -> ChainAlignment:
+    def from_msas(
+        cls,
+        chain_id: str,
+        paired: A3mMsa,
+        deep: A3mMsa | None = None,
+        kind: ChainKind = ChainKind.PROTEIN,
+    ) -> ChainAlignment:
         """Build from alignments, checking that both describe the same query."""
         if deep is not None and deep.query.projection != paired.query.projection:
             raise InvalidInputError(
@@ -97,6 +119,7 @@ class ChainAlignment:
             query=paired.query,
             paired_rows=paired.hits,
             deep_rows=deep.hits if deep is not None else (),
+            kind=kind,
         )
 
 
@@ -207,11 +230,15 @@ def _symmetric_query_duplicates(chains: Sequence[ChainAlignment]) -> list[int]:
     chain at once is what keeps AF3's own deduplication from shifting one
     chain's rows relative to another's.
     """
-    queries = {c.chain_id: c.query.projection for c in chains}
+    queries = {c.chain_id: canonical_projection(c.query.projection, c.kind) for c in chains}
     n_rows = len(chains[0].paired_rows)
     duplicates: list[int] = []
     for index in range(n_rows):
-        if any(chain.paired_rows[index].projection == queries[chain.chain_id] for chain in chains):
+        if any(
+            canonical_projection(chain.paired_rows[index].projection, chain.kind)
+            == queries[chain.chain_id]
+            for chain in chains
+        ):
             duplicates.append(index)
     return duplicates
 
@@ -223,14 +250,16 @@ def compose(
     chains: Sequence[ChainAlignment],
     *,
     mode: StackMode | str = StackMode.BLOCK_DIAGONAL,
-    max_total_rows: int = AF3_MSA_CROP_ROWS,
+    max_total_rows: int = DEFAULT_MAX_TOTAL_ROWS,
 ) -> ComposeResult:
     """Build row-aligned a3m alignments, one per chain.
 
     Args:
         chains: One entry per chain. Paired blocks must be the same depth.
         mode: How to stack chain-specific depth below the paired block.
-        max_total_rows: Row budget, defaulting to AF3's ``msa_crop_size``.
+        max_total_rows: Depth budget for each emitted alignment. The default
+            leaves room for the query row AF3 adds to the paired block, so
+            the merged MSA fits inside ``msa_crop_size`` with nothing lost.
 
     Returns:
         The alignments and a :class:`ComposeReport` naming every compromise.
@@ -270,8 +299,12 @@ def compose(
     deep: dict[str, list[A3mRow]] = {}
     dropped_deep: dict[str, int] = {}
     for chain in chains:
-        query_projection = chain.query.projection
-        kept = [row for row in chain.deep_rows if row.projection != query_projection]
+        query_canonical = canonical_projection(chain.query.projection, chain.kind)
+        kept = [
+            row
+            for row in chain.deep_rows
+            if canonical_projection(row.projection, chain.kind) != query_canonical
+        ]
         deep[chain.chain_id] = kept
         dropped_deep[chain.chain_id] = len(chain.deep_rows) - len(kept)
 
@@ -337,11 +370,13 @@ def compose(
         padding_rows=padding_rows,
         within_af3_crop=total_rows <= AF3_MSA_CROP_ROWS,
     )
-    verify_row_alignment(built)
+    verify_row_alignment(built, {c.chain_id: c.kind for c in chains})
     return ComposeResult(chains=built, report=report)
 
 
-def verify_row_alignment(chains: dict[str, A3mMsa]) -> None:
+def verify_row_alignment(
+    chains: dict[str, A3mMsa], kinds: dict[str, ChainKind] | None = None
+) -> None:
     """Assert the three guarantees. Raises :class:`InvariantViolation` if broken.
 
     Called at the end of :func:`compose`, and worth calling again on any
@@ -358,9 +393,10 @@ def verify_row_alignment(chains: dict[str, A3mMsa]) -> None:
         )
 
     for chain_id, msa in chains.items():
-        query_projection = msa.query.projection
+        kind = (kinds or {}).get(chain_id, ChainKind.PROTEIN)
+        query_canonical = canonical_projection(msa.query.projection, kind)
         for index, row in enumerate(msa.hits, start=1):
-            if row.projection == query_projection:
+            if canonical_projection(row.projection, kind) == query_canonical:
                 raise InvariantViolation(
                     f"chain {chain_id}: row {index} ({row.header!r}) matches the query under "
                     f"AF3's comparison rule. AF3 would drop it from this chain alone and shift "

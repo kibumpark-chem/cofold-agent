@@ -14,12 +14,15 @@ from cofold_agent.errors import InvalidInputError, InvariantViolation
 from cofold_agent.msa.a3m import A3mMsa, A3mRow, parse_a3m
 from cofold_agent.msa.rowalign import (
     AF3_MSA_CROP_ROWS,
+    AF3_PAIRED_QUERY_ROWS,
+    DEFAULT_MAX_TOTAL_ROWS,
     ChainAlignment,
     StackMode,
     compose,
     concatenated_rows,
     verify_row_alignment,
 )
+from cofold_agent.types import ChainKind
 
 
 def row(header: str, sequence: str) -> A3mRow:
@@ -194,10 +197,117 @@ def test_truncation_is_reported_not_silent():
     assert cut.report.lost_depth
 
 
-def test_default_budget_is_the_af3_crop_size():
+def test_default_budget_reserves_the_row_af3_adds_to_the_paired_block():
     result = compose(_chains(2, 1, 1))
-    assert result.report.max_total_rows == AF3_MSA_CROP_ROWS == 16384
+    assert AF3_MSA_CROP_ROWS == 16384
+    assert result.report.max_total_rows == DEFAULT_MAX_TOTAL_ROWS == 16383
     assert result.report.within_af3_crop
+
+
+def _af3_merged_rows(depth: int, paired_block: int = AF3_PAIRED_QUERY_ROWS) -> tuple[int, int]:
+    """Replay AF3's crop arithmetic for one chain.
+
+    With ``pairedMsa: ""`` AF3 still builds a paired block holding the query,
+    deduplicates our query row out of the unpaired MSA, then crops the unpaired
+    MSA to ``msa_crop_size - len(paired block)`` before concatenating the two
+    (``choose_paired_unpaired_msa_crop_sizes`` then ``merge_paired_and_unpaired_msa``).
+    Returns ``(rows_of_ours_that_survive, merged_total)``.
+    """
+    after_dedup = depth - paired_block  # our query row is the one AF3 removes
+    kept = min(after_dedup, AF3_MSA_CROP_ROWS - paired_block)
+    return kept, paired_block + kept
+
+
+@pytest.mark.parametrize("n_chains", [2, 3, 5])
+def test_the_budget_keeps_the_merged_msa_inside_af3s_crop(n_chains: int):
+    chains = [
+        ChainAlignment(
+            chain_id=f"C{i}",
+            query=row("q", "AAAA"),
+            paired_rows=(row(f"p{i}", "AA-A"),),
+            deep_rows=tuple(row(f"d{i}_{j}", f"{'A' * 3}{'ACDE'[j % 4]}") for j in range(50_000)),
+        )
+        for i in range(n_chains)
+    ]
+    result = compose(chains, mode=StackMode.BLOCK_DIAGONAL)
+    depth = result.report.total_rows
+
+    assert depth == DEFAULT_MAX_TOTAL_ROWS, "the budget is spent, not overrun"
+    kept, merged = _af3_merged_rows(depth)
+    assert merged <= AF3_MSA_CROP_ROWS
+    assert kept == depth - 1, "only our query row is lost, and only to deduplication"
+    # Chains are concatenated along residues, not rows, so every chain sees the
+    # same crop index and the pairing survives it.
+    assert len({msa.depth for msa in result.chains.values()}) == 1
+
+
+def test_without_the_reserve_af3_would_crop_the_last_row_away():
+    # Guards the reasoning behind DEFAULT_MAX_TOTAL_ROWS: budgeting the full
+    # 16384 leaves one row too many once AF3 adds the query to the paired block.
+    kept_reserved, _ = _af3_merged_rows(DEFAULT_MAX_TOTAL_ROWS)
+    assert kept_reserved == DEFAULT_MAX_TOTAL_ROWS - 1
+
+    kept_unreserved, _ = _af3_merged_rows(AF3_MSA_CROP_ROWS)
+    assert kept_unreserved == AF3_MSA_CROP_ROWS - 1
+    assert kept_unreserved == AF3_MSA_CROP_ROWS - AF3_PAIRED_QUERY_ROWS
+    # One of our genuine alignment rows is lost rather than just the query.
+    assert kept_unreserved < AF3_MSA_CROP_ROWS - 1 + 1
+
+
+# ------------------------------------------------- AF3's residue-id normalization
+def test_a_row_differing_only_at_a_collapsing_residue_counts_as_the_query():
+    # AF3 maps B to the same id as D, so "DDDD" and "BDDD" are one row to it.
+    # Comparing letters would miss this, AF3 would drop the row from chain A
+    # alone, and every row below it would shift out of register.
+    chains = [
+        ChainAlignment(
+            chain_id="A",
+            query=row("q", "DDDD"),
+            paired_rows=(row("b_for_d", "BDDD"), row("real", "DD-D")),
+        ),
+        ChainAlignment(
+            chain_id="B",
+            query=row("q", "CCCC"),
+            paired_rows=(row("b0", "CC-C"), row("b1", "C-CC")),
+        ),
+    ]
+    result = compose(chains, mode=StackMode.NONE)
+    assert result.report.dropped_paired_rows == (1,)
+    assert [r.header for r in result.chains["A"].hits] == ["real"]
+    assert [r.header for r in result.chains["B"].hits] == ["b1"]
+
+
+@pytest.mark.parametrize("pair", [("B", "D"), ("Z", "E"), ("U", "C"), ("J", "X"), ("O", "X")])
+def test_known_collapsing_protein_pairs_are_handled(pair: tuple[str, str]):
+    first, second = pair
+    chains = [
+        ChainAlignment(
+            chain_id="A",
+            query=row("q", second * 4),
+            paired_rows=(row("collapses", first + second * 3),),
+        ),
+        ChainAlignment(chain_id="B", query=row("q", "MMMM"), paired_rows=(row("b0", "MM-M"),)),
+    ]
+    assert compose(chains, mode=StackMode.NONE).report.dropped_paired_rows == (1,)
+
+
+def test_rna_chains_use_the_nucleic_map():
+    # Every non-ACGU letter collapses onto the unknown-nucleotide id.
+    chains = [
+        ChainAlignment(
+            chain_id="A",
+            query=row("q", "ACGN"),
+            kind=ChainKind.RNA,
+            paired_rows=(row("n_vs_t", "ACGT"),),
+        ),
+        ChainAlignment(
+            chain_id="B",
+            query=row("q", "ACGU"),
+            kind=ChainKind.RNA,
+            paired_rows=(row("b0", "AC-U"),),
+        ),
+    ]
+    assert compose(chains, mode=StackMode.NONE).report.dropped_paired_rows == (1,)
 
 
 def test_an_oversized_paired_block_is_truncated_symmetrically():
