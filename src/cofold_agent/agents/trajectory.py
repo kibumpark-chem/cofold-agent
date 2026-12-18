@@ -8,7 +8,12 @@ Prompts and responses are recorded by **hash and length**, not verbatim. The
 hash is enough to prove two runs saw the same prompt, which is what an ablation
 needs; storing the text would put sequences and file paths into a log that gets
 copied around, and would make the trajectory far larger than the result it
-describes. API keys are never written here under any circumstance.
+describes.
+
+``log_prompts=True`` adds the text, for local debugging. It is off by default
+and has to be asked for, because a trajectory with prompts in it should not be
+shared without someone having decided to share it. API keys are never written
+here under any setting.
 """
 
 from __future__ import annotations
@@ -56,10 +61,17 @@ class Event(BaseModel):
 class TrajectoryLog:
     """Append-only JSONL. Flushed per line so a killed run keeps its history."""
 
-    def __init__(self, path: str | os.PathLike[str], *, run_id: str = "") -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        run_id: str = "",
+        log_prompts: bool = False,
+    ) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id
+        self.log_prompts = log_prompts
         self._sequence = 0
         self._events: list[Event] = []
 
@@ -94,7 +106,8 @@ class TrajectoryLog:
         iteration: int = 0,
         error: str = "",
     ) -> Event:
-        """Record a model call by hash, never by content."""
+        """Record a model call. By hash unless `log_prompts` was asked for."""
+        text = {"prompt_text": prompt, "response_text": response} if self.log_prompts else {}
         return self.emit(
             EventKind.LLM_CALL,
             state=role,
@@ -111,6 +124,7 @@ class TrajectoryLog:
             schema_valid=valid,
             attempt=attempt,
             error=error,
+            **text,
         )
 
     def tool_call(

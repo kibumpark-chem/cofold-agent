@@ -1,0 +1,170 @@
+# cofold-agent evaluation manifest
+#
+# Every accession below was resolved against the UniProt REST API, and every
+# PDB reference against the RCSB API, including the chain-to-accession mapping
+# recorded in `reference_chains`. Nothing here is from memory.
+#
+# Reference structures are NOT committed. `cofold eval fetch` downloads them
+# into eval/references/, which is gitignored.
+#
+# On the decoy class: "does not interact" is a claim, and what is actually
+# known about these pairs is that no interaction has been reported, between
+# proteins of different organisms or compartments that have no shared pathway.
+# That is the standard construction for measuring a false-positive rate, and it
+# is absence of evidence rather than evidence of absence. A decoy that scores
+# as a confident interface is therefore a finding to look at, not automatically
+# a scoring failure.
+
+version: 1
+
+defaults:
+  seeds: 3
+  samples: 5
+
+targets:
+  # ------------------------------------------------- hard co-evolving complexes
+  - id: rli1_dom34
+    class: hard_coevolving
+    description: >
+      Rli1 (ABCE1) with Dom34, the ribosome-recycling partner. Both belong to
+      large paralogous families, so default name-matched MSA pairing has many
+      chances to pair the wrong orthologs. The intended test of ortholog
+      curation.
+    organism: Saccharomyces cerevisiae
+    chains:
+      - {label: RLI1, uniprot: Q03195, length: 608}
+      - {label: DOM34, uniprot: P33309, length: 386}
+    expected_interaction: true
+    reference_pdb: null
+    reference_note: >
+      No binary crystal structure; Rli1/Dom34 are characterised in ribosome
+      complexes. DockQ is therefore unavailable for this target and is reported
+      as such rather than substituted.
+
+  - id: eef2_hgh1
+    class: hard_coevolving
+    description: >
+      eEF2 with its co-chaperone Hgh1. OrthoPairMSA's own worked example, kept
+      so the adapter is exercised on the pair it was written for.
+    organism: Saccharomyces cerevisiae
+    chains:
+      - {label: EF2, uniprot: P32324, length: 842}
+      - {label: HGH1, uniprot: P48362, length: 394}
+    expected_interaction: true
+    reference_pdb: null
+    reference_note: No binary structure in the PDB.
+
+  # ------------------------------------------------------ multi-state complexes
+  # The same two chains in two conformational states. A method that only ever
+  # returns one of them is not wrong about the fold -- it is blind to the
+  # biology, and that is what these two entries measure.
+  - id: hemoglobin_t_state
+    class: multi_state
+    description: Human deoxyhaemoglobin alpha/beta dimer, the T (tense) state.
+    organism: Homo sapiens
+    chains:
+      - {label: HBA, uniprot: P69905, length: 142}
+      - {label: HBB, uniprot: P68871, length: 147}
+    expected_interaction: true
+    reference_pdb: 2HHB
+    reference_chains: {HBA: A, HBB: B}
+    conformational_partner: hemoglobin_r_state
+
+  - id: hemoglobin_r_state
+    class: multi_state
+    description: Human oxyhaemoglobin alpha/beta dimer, the R (relaxed) state.
+    organism: Homo sapiens
+    chains:
+      - {label: HBA, uniprot: P69905, length: 142}
+      - {label: HBB, uniprot: P68871, length: 147}
+    expected_interaction: true
+    reference_pdb: 1HHO
+    reference_chains: {HBA: A, HBB: B}
+    conformational_partner: hemoglobin_t_state
+
+  - id: calmodulin_mlck_peptide
+    class: multi_state
+    description: >
+      Calmodulin bound to the MLCK recognition peptide. Calmodulin is the
+      textbook two-state protein, and the partner is a short peptide, so this
+      is also the target that exercises the peptide/SLiM gate regime.
+    organism: Homo sapiens
+    chains:
+      - {label: CALM1, uniprot: P0DP23, length: 149}
+      - {label: MLCK_PEPTIDE, uniprot: P11799, length: 20, is_peptide: true}
+    expected_interaction: true
+    reference_pdb: 1CDL
+    reference_chains: {CALM1: A, MLCK_PEPTIDE: E}
+
+  # --------------------------------------------- pulldown / shared-chain reuse
+  # These two share GroEL. Its MSA must be searched once and reused, which is
+  # what the cache-hit-rate metric measures.
+  - id: groel_groes
+    class: pulldown_repeat
+    description: >
+      GroEL with its co-chaperonin GroES. A real, well-characterised interface
+      with a reference structure: the positive control for the whole harness.
+    organism: Escherichia coli
+    chains:
+      - {label: GROEL, uniprot: P0A6F5, length: 548}
+      - {label: GROES, uniprot: P0A6F9, length: 97}
+    expected_interaction: true
+    reference_pdb: 1AON
+    reference_chains: {GROEL: A, GROES: O}
+
+  - id: groel_lysozyme
+    class: pulldown_repeat
+    description: >
+      GroEL against chicken lysozyme. Shares GroEL with groel_groes, so the
+      second run must be a cache hit; and lysozyme is not a GroEL partner, so a
+      confident interface here is a false positive.
+    organism: mixed
+    chains:
+      - {label: GROEL, uniprot: P0A6F5, length: 548}
+      - {label: LYSC, uniprot: P00698, length: 147}
+    expected_interaction: false
+    reference_pdb: null
+    reference_note: No interaction reported; no structure expected.
+
+  # ------------------------------------------------------ decoy non-interactors
+  - id: lysozyme_albumin
+    class: decoy_non_interactor
+    description: Chicken lysozyme and bovine serum albumin. Different organisms, no reported interaction.
+    organism: mixed
+    chains:
+      - {label: LYSC, uniprot: P00698, length: 147}
+      - {label: ALBU, uniprot: P02769, length: 607}
+    expected_interaction: false
+    reference_pdb: null
+
+  - id: male_b2microglobulin
+    class: decoy_non_interactor
+    description: >
+      E. coli periplasmic maltose-binding protein and human beta-2
+      microglobulin. Different kingdoms and compartments.
+    organism: mixed
+    chains:
+      - {label: MALE, uniprot: P0AEX9, length: 396}
+      - {label: B2M, uniprot: P61769, length: 119}
+    expected_interaction: false
+    reference_pdb: null
+
+  - id: lysozyme_groes
+    class: decoy_non_interactor
+    description: Chicken lysozyme and E. coli GroES. No shared pathway.
+    organism: mixed
+    chains:
+      - {label: LYSC, uniprot: P00698, length: 147}
+      - {label: GROES, uniprot: P0A6F9, length: 97}
+    expected_interaction: false
+    reference_pdb: null
+
+  - id: hba_male
+    class: decoy_non_interactor
+    description: Human haemoglobin alpha and E. coli maltose-binding protein.
+    organism: mixed
+    chains:
+      - {label: HBA, uniprot: P69905, length: 142}
+      - {label: MALE, uniprot: P0AEX9, length: 396}
+    expected_interaction: false
+    reference_pdb: null

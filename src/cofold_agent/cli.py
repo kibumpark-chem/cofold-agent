@@ -67,6 +67,30 @@ def build_parser() -> argparse.ArgumentParser:
     describe = sub.add_parser("config", help="show the resolved cluster configuration")
     describe.add_argument("--json", action="store_true")
 
+    evaluation = sub.add_parser("eval", help="the evaluation harness")
+    eval_sub = evaluation.add_subparsers(dest="eval_command", metavar="SUBCOMMAND")
+    eval_sub.add_parser("targets", help="list the manifest targets")
+    fetch = eval_sub.add_parser("fetch", help="download sequences and reference structures")
+    fetch.add_argument("--manifest", metavar="PATH")
+    fetch.add_argument("--references", metavar="DIR")
+    fetch.add_argument("--force", action="store_true")
+    run = eval_sub.add_parser("run", help="run conditions over the manifest")
+    run.add_argument("--manifest", metavar="PATH")
+    run.add_argument(
+        "--mode",
+        choices=["live", "replay"],
+        default="replay",
+        help="replay serves recorded outcomes; its report is stamped as not a benchmark",
+    )
+    run.add_argument("--fixtures", metavar="DIR", help="cassette directory for replay")
+    run.add_argument("--references", metavar="DIR")
+    run.add_argument("--out", metavar="DIR", default="eval_report")
+    run.add_argument("--condition", action="append", default=[])
+    run.add_argument("--target", action="append", default=[])
+    run.add_argument("--provider", help="required for the agent conditions")
+    run.add_argument("--model")
+    run.add_argument("--max-iterations", type=int, default=4)
+
     for name, spec in sorted(TOOL_REGISTRY.items()):
         tool = sub.add_parser(name, help=spec.summary, description=spec.summary)
         tool.add_argument(
@@ -187,6 +211,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(payload, indent=2))
         return EXIT_OK
 
+    if args.command == "eval":
+        return _evaluation(args)
+
     try:
         payload = _apply_overrides(_load_input(args.input), args.set)
         context = _context(args)
@@ -198,6 +225,108 @@ def main(argv: list[str] | None = None) -> int:
     indent = None if args.compact else 2
     print(result.model_dump_json(indent=indent))
     return EXIT_OK if result.ok else EXIT_TOOL_FAILED
+
+
+def _evaluation(args: argparse.Namespace) -> int:
+    """The `cofold eval` subcommands."""
+    import asyncio
+
+    from .evaluation import load_manifest, run_harness, write_report
+    from .evaluation.conditions import ALL_CONDITIONS, ConditionName
+    from .evaluation.harness import HarnessSettings
+    from .evaluation.manifest import DEFAULT_FIXTURES, DEFAULT_REFERENCES
+
+    command = getattr(args, "eval_command", None)
+    if not command:
+        print("choose a subcommand: targets, fetch, run", file=sys.stderr)
+        return EXIT_USAGE
+
+    try:
+        manifest = load_manifest(getattr(args, "manifest", None))
+    except CofoldError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return EXIT_USAGE
+
+    if command == "targets":
+        for target in manifest.targets:
+            marker = "interacts" if target.expected_interaction else "DECOY"
+            reference = target.reference_pdb or "-"
+            print(f"{target.id:<26} {target.target_class.value:<22} {marker:<10} ref={reference}")
+        return EXIT_OK
+
+    if command == "fetch":
+        from .evaluation.fetch import fetch_all
+
+        references = Path(args.references) if args.references else DEFAULT_REFERENCES
+        report = fetch_all(manifest, references_dir=references, force=args.force)
+        print(report.summary())
+        for name, reason in sorted(report.failures.items()):
+            print(f"  FAILED {name}: {reason}", file=sys.stderr)
+        return EXIT_OK if report.ok else EXIT_TOOL_FAILED
+
+    # command == "run"
+    from .evaluation.fetch import load_sequences
+
+    fixtures = Path(args.fixtures) if args.fixtures else DEFAULT_FIXTURES
+    references = Path(args.references) if args.references else DEFAULT_REFERENCES
+    conditions = (
+        tuple(ConditionName(c) for c in args.condition) if args.condition else ALL_CONDITIONS
+    )
+
+    client = None
+    if any(c.uses_llm for c in conditions):
+        if not args.provider:
+            print(
+                "error: the agent conditions need --provider (no default, so a run "
+                "cannot silently bill a backend nobody chose)",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+        from .llm import build_client
+
+        client = build_client(args.provider, args.model)
+
+    # Pre-flight: the agent conditions build a TargetSpec, which needs the
+    # sequences. Saying so here beats one opaque error per run buried in a CSV.
+    resolved = load_sequences(manifest)
+    wanted = [t for t in resolved.targets if not args.target or t.id in set(args.target)]
+    missing = [target.id for target in wanted if any(not chain.sequence for chain in target.chains)]
+    if missing and any(c.uses_llm for c in conditions):
+        print(
+            f"error: {len(missing)} target(s) have no sequence yet, and the agent "
+            f"conditions need one to build an input: {', '.join(missing[:5])}"
+            + (" ..." if len(missing) > 5 else "")
+            + "\nRun `cofold eval fetch` first, or pass only the non-agent conditions "
+            "(--condition default_af3 --condition heuristic).",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    if args.provider == "mock":
+        print(
+            "note: --provider mock exercises the plumbing only; the agent conditions "
+            "need scripted replies to do anything meaningful.",
+            file=sys.stderr,
+        )
+
+    from .agents.budget import Budget
+
+    settings = HarnessSettings(
+        mode=RunMode(args.mode),
+        conditions=conditions,
+        budget=Budget(max_iterations=args.max_iterations),
+        target_ids=tuple(args.target),
+        cassette_dir=fixtures,
+        references_dir=references,
+    )
+    context = _context(args)
+    result = asyncio.run(
+        run_harness(
+            settings=settings, context=context, manifest=load_sequences(manifest), client=client
+        )
+    )
+    paths = write_report(result, args.out)
+    print(f"{len(result.records)} runs -> {paths['markdown']} and {paths['csv']}")
+    return EXIT_OK
 
 
 if __name__ == "__main__":  # pragma: no cover

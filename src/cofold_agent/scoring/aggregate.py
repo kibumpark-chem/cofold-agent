@@ -59,6 +59,7 @@ class ScoreProvenance(BaseModel):
     protein_min_d0: float
     lis_cutoff: float
     contact_angstrom: float
+    interface_plddt_threshold: float = 70.0
     cutoff_source: str = "predictor_default"
     """``explicit`` when the caller set the cutoffs, otherwise the default used."""
     sasa_points: int | None = None
@@ -117,6 +118,12 @@ class PairScores(BaseModel):
 
     interface_residues: dict[str, list[int]] = Field(default_factory=dict)
     """Contacting residues per chain, in parent numbering when a residue map was given."""
+    high_plddt_interface_residues: dict[str, list[int]] = Field(default_factory=dict)
+    """The subset whose residue-mean pLDDT clears `interface_plddt_threshold`.
+
+    This is what the over-cropping gate compares against: a crop that removes
+    residues the model was never confident about is not evidence of anything."""
+    mean_interface_plddt: float | None = None
 
     flags: tuple[QualityFlag, ...] = ()
     unavailable: tuple[str, ...] = ()

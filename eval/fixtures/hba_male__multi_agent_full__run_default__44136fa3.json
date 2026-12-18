@@ -1,0 +1,56 @@
+{
+ "prediction_name": "hba_male__multi_agent_full__run_default",
+ "gpu_hours": 0.4,
+ "report": {
+  "global_scores": {
+   "ptm": 0.5,
+   "iptm": 0.55,
+   "has_clash": 0.0,
+   "n_chains": 2,
+   "n_tokens": 600,
+   "mean_plddt": 85.0
+  },
+  "pairs": [
+   {
+    "chains": [
+     "A",
+     "B"
+    ],
+    "iptm": 0.55,
+    "ipsae": 0.24,
+    "ilis": 0.0,
+    "lis": 0.2,
+    "clis": 0.0,
+    "lia": 300,
+    "clia": 0,
+    "n_contacts": 0,
+    "n_clashes": 0,
+    "buried_area_A2": 0.0,
+    "interface_area_A2": 0.0,
+    "interface_residues": {
+     "A": [],
+     "B": []
+    },
+    "high_plddt_interface_residues": {
+     "A": [],
+     "B": []
+    },
+    "mean_interface_plddt": 85.0,
+    "dockq": null,
+    "unavailable": [
+     "dockq: no reference fetched"
+    ]
+   }
+  ],
+  "provenance": {
+   "predictor": "af3",
+   "pae_cutoff": 10.0,
+   "dist_cutoff": 10.0,
+   "protein_min_d0": 2.0,
+   "lis_cutoff": 12.0,
+   "contact_angstrom": 8.0,
+   "interface_plddt_threshold": 70.0
+  }
+ },
+ "synthetic": true
+}

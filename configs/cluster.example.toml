@@ -36,3 +36,9 @@ default_msa_cache = ""
 # 60 s is the default. Raise it to whatever your site's shared-infrastructure policy requires —
 # some ask for 180 s. Values below 60 s warn; below 15 s are clamped to 15 s.
 min_poll_interval_s = 60
+
+[agent]
+# Write prompt and response text into trajectories, not only their hashes.
+# For local debugging only: a trajectory with prompts in it contains sequences
+# and file paths, so it should not be shared without deciding to share it.
+log_prompts = false

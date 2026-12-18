@@ -243,6 +243,27 @@ class Structure:
             return np.empty((0, 3), dtype=np.float64), []
         return self.coords[indices], kept
 
+    def residue_plddt(self, residue: Residue) -> float | None:
+        """Mean pLDDT over a residue's atoms.
+
+        AF3 writes per-atom pLDDT into the mmCIF B-factor column — verified
+        identical to the ``atom_plddts`` array of the confidences file — so this
+        reads it from the structure alone rather than index-aligning two files,
+        which would silently mis-assign if either ever reordered.
+        """
+        if residue.stop <= residue.start:
+            return None
+        values = self.b_factors[residue.start : residue.stop]
+        return float(values.mean()) if values.size else None
+
+    def residue_plddts(self, residues: Sequence[Residue]) -> dict[tuple[str, int], float]:
+        out: dict[tuple[str, int], float] = {}
+        for residue in residues:
+            value = self.residue_plddt(residue)
+            if value is not None:
+                out[residue.key] = value
+        return out
+
     def residues_without_representative(self, residues: Sequence[Residue]) -> list[Residue]:
         return [r for r in residues if r.is_polymer and self.contact_atom(r) is None]
 

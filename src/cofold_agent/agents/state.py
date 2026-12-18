@@ -62,6 +62,8 @@ class Attempt(BaseModel):
     ilis: float | None = None
     clia: int | None = None
     buried_area_A2: float | None = None
+    dockq: float | None = None
+    irmsd: float | None = None
     error: str = ""
 
     def summary(self) -> dict:
@@ -78,6 +80,7 @@ class Attempt(BaseModel):
             "iLIS": self.ilis,
             "cLIA": self.clia,
             "buried_area_A2": self.buried_area_A2,
+            "DockQ": self.dockq,
             "error": self.error,
         }
 

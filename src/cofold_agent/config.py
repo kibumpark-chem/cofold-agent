@@ -185,6 +185,18 @@ class ClusterPaths(BaseModel):
         return value
 
 
+class AgentPolicy(BaseModel):
+    """Settings for the agent layer."""
+
+    model_config = ConfigDict(frozen=True)
+
+    log_prompts: bool = False
+    """Write prompt and response text into trajectories, not only hashes.
+
+    For local debugging. Off by default: a trajectory with prompts in it holds
+    sequences and paths, and should not be shared without someone deciding to."""
+
+
 class SchedulerPolicy(BaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -200,6 +212,7 @@ class ClusterConfig(BaseModel):
     source: Path | None = None
     paths: ClusterPaths = Field(default_factory=ClusterPaths)
     scheduler: SchedulerPolicy = Field(default_factory=SchedulerPolicy)
+    agent: AgentPolicy = Field(default_factory=AgentPolicy)
 
     # ---- derived
     def workspace(self, read_roots: tuple[Path, ...] = ()) -> Workspace:
@@ -342,11 +355,11 @@ def load_cluster_config(
         )
 
     raw = _read_toml(path)
-    unknown = set(raw) - {"paths", "scheduler"}
+    unknown = set(raw) - {"paths", "scheduler", "agent"}
     if unknown:
         raise ConfigError(
             f"{path}: unknown top-level section(s): {', '.join(sorted(unknown))}; "
-            f"expected 'paths' and/or 'scheduler'",
+            f"expected 'paths', 'scheduler' and/or 'agent'",
             path=str(path),
         )
 
@@ -391,4 +404,19 @@ def load_cluster_config(
         raw_sched.get("min_poll_interval_s", DEFAULT_MIN_POLL_INTERVAL_S), path
     )
 
-    return ClusterConfig(source=path, paths=ClusterPaths(**resolved), scheduler=scheduler)
+    raw_agent = raw.get("agent", {})
+    if not isinstance(raw_agent, dict):
+        raise ConfigError(f"{path}: [agent] must be a table", path=str(path))
+    unknown_agent = set(raw_agent) - set(AgentPolicy.model_fields)
+    if unknown_agent:
+        raise ConfigError(
+            f"{path}: unknown key(s) in [agent]: {', '.join(sorted(unknown_agent))}",
+            path=str(path),
+        )
+
+    return ClusterConfig(
+        source=path,
+        paths=ClusterPaths(**resolved),
+        scheduler=scheduler,
+        agent=AgentPolicy(**raw_agent),
+    )

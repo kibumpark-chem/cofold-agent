@@ -1,0 +1,261 @@
+"""The harness: run every condition over every target, in LIVE or REPLAY.
+
+Identical inputs, identical gates, one executor shared by all five conditions.
+What varies between conditions is who decides what to run — nothing else — so a
+difference in the report is attributable to that and not to the plumbing.
+
+REPLAY serves tool outcomes from recorded cassettes, which is what makes the
+comparison affordable: five conditions over eleven targets is a lot of GPU-hours
+to spend every time someone wants to check a number.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..agents.budget import Budget
+from ..agents.gates import GateThresholds, Verdict
+from ..agents.machine import ExecutionResult
+from ..agents.state import RunOutcome, Stage
+from ..errors import InvalidInputError
+from ..llm.base import LLMClient
+from ..runmode import RunMode
+from ..scoring.aggregate import ScoreReport
+from ..tools import ToolContext
+from .conditions import ALL_CONDITIONS, ConditionName, ConditionRequest, build
+from .manifest import Manifest, ManifestTarget, load_manifest
+from .metrics import ReliabilityMetrics, is_goodhart_opportunity
+from .replay import CassetteStore
+
+Executor = Callable[..., ExecutionResult]
+
+
+@dataclass
+class RunRecord:
+    """One (target, condition) outcome plus what it cost."""
+
+    target: str
+    target_class: str
+    condition: str
+    expected_interaction: bool
+    outcome: RunOutcome
+    wall_clock_s: float
+    reliability: ReliabilityMetrics
+    report: ScoreReport | None = None
+    reference_unavailable: str = ""
+    error: str = ""
+
+    @property
+    def accepted(self) -> bool:
+        return self.outcome.stage.value == "accepted"
+
+    @property
+    def false_positive(self) -> bool:
+        """Accepted a pair with no reported interaction."""
+        return self.accepted and not self.expected_interaction
+
+    @property
+    def best_pair(self):
+        """The scores to report for this run.
+
+        Taken from the last scored attempt rather than from a stored
+        `ScoreReport`: the conditions hand back outcomes, not reports, and the
+        attempt already carries exactly the quantities the report prints.
+        """
+        if self.report and self.report.pairs:
+            return self.report.pairs[0]
+        scored = [a for a in self.outcome.attempts if a.verdict is not None]
+        return scored[-1] if scored else None
+
+
+class HarnessSettings(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    mode: RunMode = RunMode.REPLAY
+    conditions: tuple[ConditionName, ...] = ALL_CONDITIONS
+    budget: Budget = Field(default_factory=Budget)
+    thresholds: GateThresholds | None = None
+    """``None`` picks a regime per target from its chain lengths."""
+    target_ids: tuple[str, ...] = ()
+    """Empty runs every target."""
+    cassette_dir: Path | None = None
+    references_dir: Path | None = None
+    max_concurrency: int = Field(default=4, ge=1, le=32)
+
+
+@dataclass
+class HarnessResult:
+    settings: HarnessSettings
+    manifest_source: str
+    records: list[RunRecord] = field(default_factory=list)
+    started_at: float = field(default_factory=time.time)
+    synthetic_cassettes: bool = False
+
+    @property
+    def mode(self) -> RunMode:
+        return self.settings.mode
+
+    def for_condition(self, condition: str) -> list[RunRecord]:
+        return [r for r in self.records if r.condition == condition]
+
+    def conditions(self) -> list[str]:
+        return list(dict.fromkeys(r.condition for r in self.records))
+
+
+def thresholds_for(target: ManifestTarget, settings: HarnessSettings) -> GateThresholds:
+    if settings.thresholds is not None:
+        return settings.thresholds
+    return GateThresholds.for_chain_lengths(
+        {chain.label: chain.length for chain in target.chains},
+        declared_peptides={c.label for c in target.chains if c.is_peptide},
+    )
+
+
+def replay_executor(store: CassetteStore, target_id: str, condition: str) -> Executor:
+    """An executor that serves recorded outcomes instead of running anything.
+
+    The target is bound here rather than read from the state, because the
+    non-agent conditions have no state object to read it from.
+    """
+
+    def execute(action, state, context) -> ExecutionResult:
+        target = getattr(getattr(state, "target", None), "name", None) or target_id
+        step = getattr(action, "kind", "run_default")
+        if not store.has(target, condition, step):
+            return ExecutionResult(error=f"no recorded outcome for {target}/{condition}/{step}")
+        document = store.read(target, condition, step)
+        report = ScoreReport.model_validate(document["report"]) if document.get("report") else None
+        return ExecutionResult(
+            prediction_name=document.get("prediction_name", f"{target}__{step}"),
+            report=report,
+            gpu_hours=float(document.get("gpu_hours", 0.0)),
+            cropped_chains=document.get("cropped_chains"),
+            error=document.get("error", ""),
+        )
+
+    return execute
+
+
+async def run_one(
+    target: ManifestTarget,
+    condition_name: ConditionName,
+    *,
+    settings: HarnessSettings,
+    context: ToolContext,
+    executor: Executor,
+    client: LLMClient | None,
+    manifest: Manifest,
+) -> RunRecord:
+    """One condition on one target."""
+    started = time.monotonic()
+    condition = build(condition_name)
+    request = ConditionRequest(
+        target=target,
+        context=context,
+        budget=settings.budget,
+        thresholds=thresholds_for(target, settings),
+        executor=executor,
+        client=client if condition_name.uses_llm else None,
+        seeds=manifest.seeds_for(target),
+        samples=manifest.samples_for(target),
+        references_dir=settings.references_dir,
+    )
+
+    error = ""
+    try:
+        outcome = await condition.run(request)
+    except Exception as exc:  # noqa: BLE001 - one failure must not end the sweep
+        error = f"{type(exc).__name__}: {exc}"
+        outcome = RunOutcome(
+            run_id=f"{target.id}__{condition_name.value}",
+            target_name=target.id,
+            stage=Stage.FAILED,
+            stop_reason=error,
+        )
+
+    elapsed = time.monotonic() - started
+    attempts = outcome.attempts
+    opportunities = sum(1 for a in attempts if is_goodhart_opportunity(a.iptm))
+    rejections = sum(
+        1 for a in attempts if is_goodhart_opportunity(a.iptm) and a.verdict is Verdict.REJECT
+    )
+    reliability = ReliabilityMetrics(
+        schema_valid_calls=outcome.schema_valid_calls,
+        schema_total_calls=outcome.schema_total_calls,
+        llm_tokens=outcome.llm_tokens,
+        gpu_hours=outcome.gpu_hours,
+        wall_clock_s=elapsed,
+        scheduler_failures=sum(1 for a in attempts if a.error),
+        scheduler_recovered=sum(
+            1 for a, nxt in zip(attempts, attempts[1:], strict=False) if a.error and not nxt.error
+        ),
+        goodhart_opportunities=opportunities,
+        goodhart_rejections=rejections,
+    )
+
+    return RunRecord(
+        target=target.id,
+        target_class=target.target_class.value,
+        condition=condition_name.value,
+        expected_interaction=target.expected_interaction,
+        outcome=outcome,
+        wall_clock_s=elapsed,
+        reliability=reliability,
+        reference_unavailable=target.unavailable_reason(settings.references_dir),
+        error=error,
+    )
+
+
+async def run_harness(
+    *,
+    settings: HarnessSettings,
+    context: ToolContext,
+    manifest: Manifest | None = None,
+    executor: Executor | None = None,
+    client: LLMClient | None = None,
+) -> HarnessResult:
+    """Run the requested conditions over the requested targets."""
+    manifest = manifest or load_manifest()
+    if settings.mode is RunMode.REPLAY and executor is None and settings.cassette_dir is None:
+        raise InvalidInputError("replay mode needs either a cassette_dir or an explicit executor")
+
+    targets = (
+        [manifest.by_id(tid) for tid in settings.target_ids]
+        if settings.target_ids
+        else list(manifest.targets)
+    )
+    store = CassetteStore(settings.cassette_dir) if settings.cassette_dir else None
+    result = HarnessResult(
+        settings=settings,
+        manifest_source=str(manifest.source or "<memory>"),
+        synthetic_cassettes=bool(store and store.any_synthetic()),
+    )
+
+    semaphore = asyncio.Semaphore(settings.max_concurrency)
+
+    async def guarded(target: ManifestTarget, condition: ConditionName) -> RunRecord:
+        async with semaphore:
+            chosen = executor or (
+                replay_executor(store, target.id, condition.value) if store else None
+            )
+            if chosen is None:
+                raise InvalidInputError("no executor available for this run")
+            return await run_one(
+                target,
+                condition,
+                settings=settings,
+                context=context,
+                executor=chosen,
+                client=client,
+                manifest=manifest,
+            )
+
+    tasks = [guarded(target, condition) for target in targets for condition in settings.conditions]
+    result.records = list(await asyncio.gather(*tasks))
+    return result

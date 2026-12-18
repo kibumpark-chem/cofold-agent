@@ -1,0 +1,82 @@
+{
+ "prediction_name": "calmodulin_mlck_peptide__heuristic__add_cofactor_or_ion",
+ "gpu_hours": 0.6,
+ "report": {
+  "global_scores": {
+   "ptm": 0.67,
+   "iptm": 0.72,
+   "has_clash": 0.0,
+   "n_chains": 2,
+   "n_tokens": 600,
+   "mean_plddt": 85.0
+  },
+  "pairs": [
+   {
+    "chains": [
+     "A",
+     "B"
+    ],
+    "iptm": 0.72,
+    "ipsae": 0.46,
+    "ilis": 0.28,
+    "lis": 0.48,
+    "clis": 0.28,
+    "lia": 300,
+    "clia": 6,
+    "n_contacts": 22,
+    "n_clashes": 0,
+    "buried_area_A2": 340.0,
+    "interface_area_A2": 170.0,
+    "interface_residues": {
+     "A": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+     ],
+     "B": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+     ]
+    },
+    "high_plddt_interface_residues": {
+     "A": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+     ],
+     "B": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15
+     ]
+    },
+    "mean_interface_plddt": 85.0,
+    "dockq": 0.58,
+    "unavailable": []
+   }
+  ],
+  "provenance": {
+   "predictor": "af3",
+   "pae_cutoff": 10.0,
+   "dist_cutoff": 10.0,
+   "protein_min_d0": 2.0,
+   "lis_cutoff": 12.0,
+   "contact_angstrom": 8.0,
+   "interface_plddt_threshold": 70.0
+  }
+ },
+ "synthetic": true
+}

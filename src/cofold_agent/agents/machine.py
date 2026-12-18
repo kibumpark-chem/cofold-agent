@@ -84,12 +84,14 @@ class CofoldMachine:
         *,
         prompts: Prompts | None = None,
         use_playbook: bool = True,
-        trajectory_dir: Path | None = None,
+        log_prompts: bool = False,
     ) -> None:
         self.client = client
         self.executor = executor
         self.context = context
         self.prompts = prompts or Prompts.load(use_playbook=use_playbook)
+        self.log_prompts = log_prompts
+        """Record prompt and response text, not only hashes. Off by default."""
 
     # ------------------------------------------------------------------ driving
     async def run(
@@ -106,7 +108,7 @@ class CofoldMachine:
         path = trajectory_path or (
             self.context.workspace.ensure_dir("trajectories") / f"{run_id}.jsonl"
         )
-        log = TrajectoryLog(path, run_id=run_id)
+        log = TrajectoryLog(path, run_id=run_id, log_prompts=self.log_prompts)
         lengths = {c.label: c.length for c in target.chains if c.kind.is_polymer}
         declared = {c.label for c in target.chains if getattr(c, "is_peptide", False)}
 
@@ -352,6 +354,8 @@ class CofoldMachine:
             ilis=pair.ilis if pair else None,
             clia=pair.clia if pair else None,
             buried_area_A2=pair.buried_area_A2 if pair else None,
+            dockq=pair.dockq if pair else None,
+            irmsd=pair.irmsd if pair else None,
         )
         state = state.with_attempt(attempt).advance(
             Stage.VERIFY,
@@ -420,9 +424,12 @@ def _update_baseline(state: RunState, outcome: ExecutionResult, index: int) -> C
         return state.baseline
     if clia < state.thresholds.baseline_min_clia:
         return state.baseline
+    # Only confidently placed residues count: a crop that removes residues the
+    # model was never sure about has not removed evidence of anything.
+    confident = dict(pair.high_plddt_interface_residues) or dict(pair.interface_residues)
     return CropBaseline(
         attempt=index,
         clia=clia,
         iptm=outcome.report.global_scores.iptm,
-        high_plddt_interface_residues=dict(pair.interface_residues),
+        high_plddt_interface_residues=confident,
     )

@@ -1,0 +1,94 @@
+{
+ "prediction_name": "hemoglobin_r_state__default_af3__add_seeds",
+ "gpu_hours": 0.6,
+ "report": {
+  "global_scores": {
+   "ptm": 0.61,
+   "iptm": 0.66,
+   "has_clash": 0.0,
+   "n_chains": 2,
+   "n_tokens": 600,
+   "mean_plddt": 85.0
+  },
+  "pairs": [
+   {
+    "chains": [
+     "A",
+     "B"
+    ],
+    "iptm": 0.66,
+    "ipsae": 0.41,
+    "ilis": 0.19,
+    "lis": 0.39,
+    "clis": 0.19,
+    "lia": 300,
+    "clia": 9,
+    "n_contacts": 40,
+    "n_clashes": 0,
+    "buried_area_A2": 520.0,
+    "interface_area_A2": 260.0,
+    "interface_residues": {
+     "A": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18
+     ],
+     "B": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18
+     ]
+    },
+    "high_plddt_interface_residues": {
+     "A": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18
+     ],
+     "B": [
+      10,
+      11,
+      12,
+      13,
+      14,
+      15,
+      16,
+      17,
+      18
+     ]
+    },
+    "mean_interface_plddt": 85.0,
+    "dockq": 0.19,
+    "unavailable": []
+   }
+  ],
+  "provenance": {
+   "predictor": "af3",
+   "pae_cutoff": 10.0,
+   "dist_cutoff": 10.0,
+   "protein_min_d0": 2.0,
+   "lis_cutoff": 12.0,
+   "contact_angstrom": 8.0,
+   "interface_plddt_threshold": 70.0
+  }
+ },
+ "synthetic": true
+}

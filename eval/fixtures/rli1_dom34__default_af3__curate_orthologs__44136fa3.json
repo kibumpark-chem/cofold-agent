@@ -1,0 +1,72 @@
+{
+ "prediction_name": "rli1_dom34__default_af3__curate_orthologs",
+ "gpu_hours": 0.6,
+ "report": {
+  "global_scores": {
+   "ptm": 0.39,
+   "iptm": 0.44,
+   "has_clash": 0.0,
+   "n_chains": 2,
+   "n_tokens": 600,
+   "mean_plddt": 85.0
+  },
+  "pairs": [
+   {
+    "chains": [
+     "A",
+     "B"
+    ],
+    "iptm": 0.44,
+    "ipsae": 0.22,
+    "ilis": 0.08,
+    "lis": 0.28,
+    "clis": 0.08,
+    "lia": 300,
+    "clia": 3,
+    "n_contacts": 11,
+    "n_clashes": 0,
+    "buried_area_A2": 180.0,
+    "interface_area_A2": 90.0,
+    "interface_residues": {
+     "A": [
+      10,
+      11,
+      12
+     ],
+     "B": [
+      10,
+      11,
+      12
+     ]
+    },
+    "high_plddt_interface_residues": {
+     "A": [
+      10,
+      11,
+      12
+     ],
+     "B": [
+      10,
+      11,
+      12
+     ]
+    },
+    "mean_interface_plddt": 85.0,
+    "dockq": null,
+    "unavailable": [
+     "dockq: no reference fetched"
+    ]
+   }
+  ],
+  "provenance": {
+   "predictor": "af3",
+   "pae_cutoff": 10.0,
+   "dist_cutoff": 10.0,
+   "protein_min_d0": 2.0,
+   "lis_cutoff": 12.0,
+   "contact_angstrom": 8.0,
+   "interface_plddt_threshold": 70.0
+  }
+ },
+ "synthetic": true
+}

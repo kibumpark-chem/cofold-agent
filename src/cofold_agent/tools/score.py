@@ -65,6 +65,8 @@ class ScoreIn(BaseModel):
     protein_min_d0: float = Field(default=DEFAULT_MIN_D0, gt=0)
     lis_cutoff: float = Field(default=DEFAULT_LIS_CUTOFF, gt=0)
     contact_angstrom: float = Field(default=DEFAULT_CONTACT_ANGSTROM, gt=0)
+    interface_plddt_threshold: float = Field(default=70.0, ge=0.0, le=100.0)
+    """pLDDT at or above which an interface residue counts as confidently placed."""
 
     heavy_contact_angstrom: float = Field(default=5.0, gt=0)
     """Heavy-atom distance defining an atomic contact.
@@ -162,6 +164,7 @@ def score_complex_interface(payload: ScoreIn, context: ToolContext) -> ScoreRepo
         protein_min_d0=payload.protein_min_d0,
         lis_cutoff=payload.lis_cutoff,
         contact_angstrom=payload.contact_angstrom,
+        interface_plddt_threshold=payload.interface_plddt_threshold,
         cutoff_source=cutoff_source,
         sasa_points=payload.sasa_points if payload.compute_physics else None,
         implementations={
@@ -338,6 +341,23 @@ def _score_pair(
             chain_a: _remap(ids_a, maps.get(chain_a)),
             chain_b: _remap(ids_b, maps.get(chain_b)),
         }
+
+        # The confidently placed subset, which is what the over-cropping gate
+        # measures a later crop against.
+        plddts = structure.residue_plddts(
+            [kept_a[i] for i in range(len(kept_a)) if mask_a[i]]
+            + [kept_b[j] for j in range(len(kept_b)) if mask_b[j]]
+        )
+        confident: dict[str, list[int]] = {chain_a: [], chain_b: []}
+        for (chain, residue_id), value in plddts.items():
+            if chain in confident and value >= payload.interface_plddt_threshold:
+                confident[chain].append(residue_id)
+        values["high_plddt_interface_residues"] = {
+            chain_a: _remap(sorted(confident[chain_a]), maps.get(chain_a)),
+            chain_b: _remap(sorted(confident[chain_b]), maps.get(chain_b)),
+        }
+        if plddts:
+            values["mean_interface_plddt"] = round(sum(plddts.values()) / len(plddts), 2)
 
     if (
         values.get("n_contacts")
