@@ -15,6 +15,7 @@ import pytest
 from cofold_agent.errors import InvalidInputError, NotFoundError
 from cofold_agent.scoring.physics import (
     PROBE_RADIUS,
+    buried_area,
     contact_map,
     interface_physics,
     shrake_rupley,
@@ -342,3 +343,86 @@ def test_contact_map_reports_residues_it_could_not_place(tmp_path):
     assert kept_a == []
     assert len(dropped) == 1
     assert contacts.shape == (0, 1)
+
+
+# ------------------------------------------------- exact probe-horizon pruning
+def _full_buried_area(coords_a, radii_a, coords_b, radii_b, n_points):
+    """The naive three-call calculation, for comparison."""
+    sasa_a = shrake_rupley(coords_a, radii_a, n_points=n_points).sum()
+    sasa_b = shrake_rupley(coords_b, radii_b, n_points=n_points).sum()
+    sasa_ab = shrake_rupley(
+        np.concatenate([coords_a, coords_b]),
+        np.concatenate([radii_a, radii_b]),
+        n_points=n_points,
+    ).sum()
+    return float(sasa_a + sasa_b - sasa_ab)
+
+
+def random_chain(n_atoms, origin, seed, spread=9.0):
+    rng = np.random.default_rng(seed)
+    coords = rng.uniform(-spread, spread, size=(n_atoms, 3)) + np.asarray(origin)
+    radii = rng.choice([1.52, 1.55, 1.70, 1.80], size=n_atoms)
+    return coords, radii
+
+
+@pytest.mark.parametrize("offset", [6.0, 9.0, 12.0, 16.0])
+def test_pruned_buried_area_matches_the_full_calculation_exactly(offset):
+    # The acceptance criterion for the optimisation: identical answers, not
+    # merely close ones. Pruning drops atoms that provably cancel.
+    coords_a, radii_a = random_chain(90, (0, 0, 0), seed=1)
+    coords_b, radii_b = random_chain(90, (offset, 0, 0), seed=2)
+
+    pruned, evaluated = buried_area(coords_a, radii_a, coords_b, radii_b, n_points=300)
+    full = _full_buried_area(coords_a, radii_a, coords_b, radii_b, n_points=300)
+
+    assert pruned == pytest.approx(full, abs=1e-9)
+    # Two passes per side, so the unpruned cost is about 3x the pair size.
+    assert evaluated <= 3 * (len(coords_a) + len(coords_b))
+
+
+def test_separated_chains_are_zero_without_any_sasa_call():
+    coords_a, radii_a = random_chain(60, (0, 0, 0), seed=3)
+    coords_b, radii_b = random_chain(60, (200.0, 0, 0), seed=4)
+    buried, evaluated = buried_area(coords_a, radii_a, coords_b, radii_b, n_points=300)
+    assert buried == 0.0
+    assert evaluated == 0, "no Shrake-Rupley call is needed when nothing is in reach"
+
+
+def test_pruning_evaluates_far_fewer_atoms_than_the_pair_holds():
+    # Two large chains touching over a small patch: the saving is the point.
+    coords_a, radii_a = random_chain(400, (0, 0, 0), seed=5, spread=22.0)
+    coords_b, radii_b = random_chain(400, (46.0, 0, 0), seed=6, spread=22.0)
+    buried, evaluated = buried_area(coords_a, radii_a, coords_b, radii_b, n_points=200)
+    assert buried > 0.0, "the chains do touch"
+    unpruned = 3 * (len(coords_a) + len(coords_b))
+    assert evaluated < unpruned / 3, (
+        f"pruning evaluated {evaluated} atom-passes against an unpruned {unpruned}"
+    )
+
+
+def test_the_horizon_is_derived_from_radii_not_a_magic_constant():
+    # Two atoms just outside r_i + r_j + 2*probe bury nothing; just inside, they do.
+    radii = np.array([1.70])
+    horizon = 1.70 + 1.70 + 2 * PROBE_RADIUS
+    outside, evaluated_out = buried_area(
+        np.zeros((1, 3)), radii, np.array([[horizon + 0.01, 0.0, 0.0]]), radii, n_points=500
+    )
+    assert (outside, evaluated_out) == (0.0, 0)
+
+    inside, evaluated_in = buried_area(
+        np.zeros((1, 3)), radii, np.array([[horizon - 0.1, 0.0, 0.0]]), radii, n_points=500
+    )
+    assert evaluated_in > 0
+    assert inside >= 0.0
+
+
+def test_interface_physics_reports_what_pruning_saved(tmp_path):
+    physics = interface_physics(two_chain_structure(tmp_path, 4.0), "A", "B", sasa_points=200)
+    assert physics.n_pair_atoms == 10
+    assert physics.n_sasa_atoms > 0
+    assert not physics.sasa_skipped_no_contact
+
+    far = interface_physics(two_chain_structure(tmp_path, 60.0), "A", "B", sasa_points=200)
+    assert far.buried_area_A2 == 0.0
+    assert far.n_sasa_atoms == 0
+    assert far.sasa_skipped_no_contact

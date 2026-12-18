@@ -130,8 +130,14 @@ def _first(document: dict, *names: str):
     return None
 
 
-def read_confidences(path: str | Path) -> Confidences:
-    """Read ``*_confidences.json`` (AF3) or a Boltz equivalent."""
+def read_confidences(path: str | Path, *, load_contact_probs: bool = False) -> Confidences:
+    """Read ``*_confidences.json`` (AF3) or a Boltz equivalent.
+
+    These files are large — one nine-chain model observed here is 195 MB, of
+    which ``contact_probs`` is half — and nothing in the scoring path uses
+    ``contact_probs``, so it is left out unless asked for. The remaining cost
+    is ``json.loads`` on the rest, which is inherent to the format.
+    """
     source = Path(path)
     document = _load(source)
 
@@ -155,7 +161,7 @@ def read_confidences(path: str | Path) -> Confidences:
         token_res_ids = list(range(1, len(token_chain_ids) + 1))
 
     plddts = _first(document, "atom_plddts", "plddt")
-    contact = _first(document, "contact_probs")
+    contact = _first(document, "contact_probs") if load_contact_probs else None
 
     return Confidences(
         pae=pae,
