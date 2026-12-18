@@ -40,6 +40,10 @@ class QualityFlag(str, Enum):
     LARGE_DIRECTIONAL_ASYMMETRY = "LARGE_DIRECTIONAL_ASYMMETRY"
     """ipSAE differs sharply by direction; one chain is placed on the other but
     not the reverse."""
+    OVERCROPPED = "OVERCROPPED"
+    """A crop removed a previously credible interface while the score improved."""
+    SINGLE_SEED_OUTLIER = "SINGLE_SEED_OUTLIER"
+    """One sample looks good and its siblings do not."""
     MISSING_CONTACT_GEOMETRY = "MISSING_CONTACT_GEOMETRY"
     """Residues had neither Cb nor Ca, so the contact map is incomplete."""
 

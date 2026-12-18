@@ -25,7 +25,7 @@ gemini = ["google-genai>=0.3"]
 openai = ["openai>=1.40"]
 mcp = ["mcp>=1.2"]
 eval = ["pyyaml>=6.0", "requests>=2.31", "biotite>=0.40"]
-dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.6"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "pytest-cov>=5.0", "ruff>=0.6"]
 
 [project.scripts]
 cofold = "cofold_agent.cli:main"
@@ -37,6 +37,8 @@ packages = ["src/cofold_agent"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q --strict-markers"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "needs_upstream: cross-check against an upstream reference implementation; skipped when absent",
 ]
