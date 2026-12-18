@@ -1,0 +1,38 @@
+# cofold-agent cluster configuration — the ONLY place site-specific values live.
+#
+# Copy this file, edit it, and select it with one of:
+#   cofold --cluster-config /path/to/my.cluster.toml ...
+#   export COFOLD_CLUSTER_CONFIG=/path/to/my.cluster.toml
+#   ./cofold.cluster.toml                      (working directory)
+#   ~/.config/cofold-agent/cluster.toml        (per user)
+#
+# Files named *.local.toml and ./cofold.cluster.toml are gitignored.
+
+[paths]
+# Checkout of the alphafold3-from-fasta pipeline (read-only; cofold-agent never modifies it).
+af3_repo = "/path/to/alphafold3-from-fasta"
+
+# The site .ini that alphafold3-from-fasta reads. cofold-agent parses this at runtime to
+# discover GPU tiers (names, partitions, token limits, time limits). Tier names are NEVER
+# hardcoded in cofold-agent — this file is the single source of truth.
+af3_config = "/path/to/alphafold3-from-fasta/config/your_site.ini"
+
+# Checkout of OrthoPairMSA (read-only).
+orthopair_repo = "/path/to/OrthoPairMSA"
+
+# Where cofold-agent writes everything: AF3 inputs it builds, a3m variants, trajectories,
+# reports. Every path a tool is handed is validated to stay inside this directory.
+# Prefer durable storage; purge-on-a-timer scratch will lose results.
+workspace = "/path/to/scratch/cofold-agent"
+
+# Shared monomer MSA/template cache. Leave empty to use each results folder's own
+# _pipeline/msa_cache. Point several projects at one directory to share monomer features.
+default_msa_cache = ""
+
+[scheduler]
+# Minimum seconds between scheduler queries (squeue/sacct). cofold-agent reads job state from
+# files on disk wherever it can and only queries the scheduler through a rate limiter.
+#
+# 60 s is the default. Raise it to whatever your site's shared-infrastructure policy requires —
+# some ask for 180 s. Values below 60 s warn; below 15 s are clamped to 15 s.
+min_poll_interval_s = 60

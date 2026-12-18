@@ -1,0 +1,22 @@
+# Site-specific cluster configuration — never committed.
+*.local.toml
+cofold.cluster.toml
+
+# Experimental reference structures are fetched, not committed.
+eval/references/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# Tooling
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+uv.lock
