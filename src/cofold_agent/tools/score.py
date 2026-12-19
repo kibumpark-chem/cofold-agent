@@ -367,7 +367,13 @@ def _score_pair(
     ):
         flags.append(QualityFlag.CONFIDENT_AND_CONTACTING)
 
-    unavailable.append("n_hbonds: not computed; see n_polar_contacts")
+    # `interface_physics` already explains this when it runs; only add the note
+    # here if physics was skipped, so the reason appears exactly once.
+    if not any(reason.startswith("n_hbonds") for reason in unavailable):
+        unavailable.append(
+            "n_hbonds: not computed; hydrogen bonds need donor-H-acceptor geometry "
+            "and AF3 writes no hydrogens"
+        )
 
     if reference is not None:
         result = compute_dockq(structure.source, reference, chain_map=payload.chain_map)

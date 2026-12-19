@@ -340,3 +340,21 @@ def test_a_path_outside_the_workspace_is_refused(context):
     result = score(context, structure="/etc/passwd")
     assert not result.ok
     assert result.error.code is ErrorCode.PATH_ESCAPE
+
+
+@pytest.mark.parametrize("compute_physics", [True, False])
+def test_n_hbonds_is_explained_exactly_once(tmp_path, context, compute_physics: bool):
+    # It was reported twice when physics ran: once by interface_physics and
+    # once by an unconditional append here.
+    result = score(
+        context,
+        structure=str(build_model(tmp_path, gap=5.0)),
+        confidences=str(build_confidences(tmp_path, cross_pae=2.0)),
+        compute_physics=compute_physics,
+        sasa_points=200,
+    )
+    pair = result.data.pair("A", "B")
+    reasons = [r for r in pair.unavailable if r.startswith("n_hbonds")]
+    assert len(reasons) == 1, f"n_hbonds explained {len(reasons)} times: {reasons}"
+    assert "hydrogens" in reasons[0]
+    assert pair.n_hbonds is None

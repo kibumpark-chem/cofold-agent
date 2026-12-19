@@ -243,6 +243,61 @@ def test_the_mcp_package_is_optional():
     assert module.build_tool_descriptors()
 
 
+async def test_the_mcp_server_answers_a_real_protocol_session(context):
+    # Regression test with a history: `build_server` was written against the
+    # `mcp` 1.x decorator API and every other test here exercised only the
+    # descriptor and dispatch helpers, so the suite stayed green while the
+    # server itself could not be constructed at all. This drives a genuine
+    # initialize / tools/list / tools/call exchange over in-memory streams, so
+    # the handler wiring is covered, not just the pieces around it.
+    memory = pytest.importorskip("mcp.shared.memory")
+    anyio = pytest.importorskip("anyio")
+    from functools import partial
+
+    from mcp import ClientSession
+
+    from cofold_agent.mcp.server import build_server
+
+    server = build_server(context)
+    expected = {spec.name for spec in TOOL_REGISTRY.values()}
+
+    async with memory.create_client_server_memory_streams() as (client_streams, server_streams):
+        client_read, client_write = client_streams
+        server_read, server_write = server_streams
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(
+                partial(
+                    server.run,
+                    server_read,
+                    server_write,
+                    server.create_initialization_options(),
+                    raise_exceptions=True,
+                )
+            )
+            async with ClientSession(client_read, client_write) as session:
+                await session.initialize()
+
+                listed = await session.list_tools()
+                assert {tool.name for tool in listed.tools} == expected
+                for tool in listed.tools:
+                    # by_alias keeps this readable across mcp 1.x/2.x, which
+                    # differ on whether the field is inputSchema or input_schema.
+                    schema = tool.model_dump(by_alias=True)["inputSchema"]
+                    assert schema["type"] == "object"
+                    assert tool.description
+
+                # A typed failure must arrive as readable content, not as a
+                # transport error: a planner has to be able to act on it.
+                called = await session.call_tool(
+                    "score_complex_interface",
+                    {"structure": str(context.workspace.root / "absent.cif")},
+                )
+                payload = json.loads(called.content[0].text)
+                assert called.model_dump(by_alias=True)["isError"] is True
+                assert payload["error"]["code"] == ErrorCode.NOT_FOUND.value
+            tasks.cancel_scope.cancel()
+
+
 def test_a_path_outside_the_workspace_is_refused_by_the_cli(tmp_path, capsys):
     # The sandbox applies to the CLI exactly as it does to the Python API:
     # naming a file outside the workspace is refused before anything reads it.

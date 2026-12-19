@@ -99,22 +99,53 @@ def _require_mcp():
     return Server, Tool, TextContent
 
 
-def build_server(context: ToolContext | None = None):  # pragma: no cover - needs mcp
-    """Build the MCP server object, wiring the registry to its handlers."""
+def build_server(context: ToolContext | None = None):
+    """Build the MCP server object, wiring the registry to its handlers.
+
+    The ``mcp`` package changed its handler API between 1.x (``@server.list_tools()``
+    decorators returning bare lists) and 2.x (``on_list_tools=`` / ``on_call_tool=``
+    constructor callbacks returning ``ListToolsResult`` / ``CallToolResult``).
+    Both are supported, selected by capability rather than by version string, so
+    this works across the window without pinning either side.
+    """
     Server, Tool, TextContent = _require_mcp()
     active = context or build_context()
-    server = Server(SERVER_NAME, version=__version__)
 
-    @server.list_tools()
-    async def list_tools() -> list:
+    def tools() -> list:
         return [Tool(**descriptor) for descriptor in build_tool_descriptors()]
 
-    @server.call_tool()
-    async def handle(name: str, arguments: dict[str, Any] | None) -> list:
-        text, _ = call_tool(name, arguments, active)
-        return [TextContent(type="text", text=text)]
+    if hasattr(Server, "list_tools"):  # mcp 1.x: decorator handlers
+        server = Server(SERVER_NAME, version=__version__)
 
-    return server
+        @server.list_tools()
+        async def list_tools_v1() -> list:
+            return tools()
+
+        @server.call_tool()
+        async def call_tool_v1(name: str, arguments: dict[str, Any] | None) -> list:
+            text, _ = call_tool(name, arguments, active)
+            return [TextContent(type="text", text=text)]
+
+        return server
+
+    # mcp 2.x: handlers are constructor callbacks over typed request params.
+    from mcp import types as mcp_types  # noqa: PLC0415
+
+    async def on_list_tools(_ctx: Any, _params: Any) -> Any:
+        return mcp_types.ListToolsResult(tools=tools())
+
+    async def on_call_tool(_ctx: Any, params: Any) -> Any:
+        text, is_error = call_tool(params.name, params.arguments, active)
+        return mcp_types.CallToolResult(
+            content=[TextContent(type="text", text=text)], is_error=is_error
+        )
+
+    return Server(
+        SERVER_NAME,
+        version=__version__,
+        on_list_tools=on_list_tools,
+        on_call_tool=on_call_tool,
+    )
 
 
 def main(argv: list[str] | None = None) -> int:  # pragma: no cover - needs mcp
