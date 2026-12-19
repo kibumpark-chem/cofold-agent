@@ -87,9 +87,10 @@ flowchart TB
         direction LR
         C1["default_af3"]
         C2["heuristic"]
-        C3["single_agent"]
-        C4["multi_agent_no_playbook"]
-        C5["multi_agent_full"]
+        C3["single_agent_ungated<br/><i>gate control</i>"]
+        C4["single_agent"]
+        C5["multi_agent_no_playbook"]
+        C6["multi_agent_full"]
     end
 
     RP["report.md + results.csv<br/><i>AUROC · FPR · Goodhart rate · cost</i>"]
@@ -261,6 +262,12 @@ central comparison — **AUROC and FPR@95%TPR for ipTM alone versus ipSAE2
 alone versus the ipSAE2 + iLIS + physics conjunction.** That table is built so it
 *can* say ipTM won; a comparison that could only confirm the thesis would not be
 evidence of anything.
+
+The gates get the same treatment. `single_agent_ungated` is identical to
+`single_agent` except that the model's own `Accept` settles the verdict, so the
+report counts the results a code-enforced verdict would have refused rather than
+asserting that it refuses them. If that count is zero, the gates are not earning
+their place.
 
 Three safeguards on that section:
 
