@@ -185,6 +185,48 @@ ACTION_TYPES: tuple[type[_Action], ...] = (
     Escalate,
 )
 
+
+def variants_requested(action: Action) -> int:
+    """How many predictions one step of this action would submit."""
+    if isinstance(action, PerturbMsa):
+        return max(1, len(action.max_ali_ladder)) * action.n_replicates
+    return 1
+
+
+def _spread(values: tuple[int, ...], keep: int) -> tuple[int, ...]:
+    """``keep`` rungs spanning the ladder, endpoints included.
+
+    Truncating to the first *n* would keep only the deepest subsamples and drop
+    the shallow end, which is where MSA perturbation does most of its work. An
+    evenly spaced subset keeps the ladder's range, which is what the action was
+    for.
+    """
+    if keep >= len(values):
+        return values
+    if keep <= 1:
+        return (values[0],)
+    step = (len(values) - 1) / (keep - 1)
+    return tuple(values[round(index * step)] for index in range(keep))
+
+
+def cap_variants(action: Action, max_variants: int) -> Action:
+    """The same action, trimmed so one step submits at most ``max_variants`` jobs.
+
+    This rewrites the action itself rather than recording an intention, because
+    the executor is handed the action and nothing downstream re-reads the cap.
+    Replicates are the first thing dropped: they repeat a depth, where a rung
+    adds one.
+    """
+    if max_variants < 1:
+        raise ValueError("max_variants must be at least 1")
+    if not isinstance(action, PerturbMsa) or variants_requested(action) <= max_variants:
+        return action
+    ladder = action.max_ali_ladder or (0,)
+    return action.model_copy(
+        update={"n_replicates": 1, "max_ali_ladder": _spread(tuple(ladder), max_variants)}
+    )
+
+
 ACTION_KINDS: tuple[str, ...] = tuple(
     action.model_fields["kind"].default for action in ACTION_TYPES
 )

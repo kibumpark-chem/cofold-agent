@@ -33,7 +33,7 @@ from ..llm.base import LLMClient, StructuredCallError
 from ..scoring.aggregate import ScoreReport
 from ..tools import ToolContext
 from . import roles
-from .actions import Accept, Action, Escalate, PerturbMsa
+from .actions import Accept, Action, Escalate, cap_variants, variants_requested
 from .budget import Budget, Spend, cap_fan_out, check
 from .gates import CropBaseline, GateInput, GateThresholds, SeedObservation, Verdict, evaluate
 from .roles import Prompts
@@ -207,7 +207,7 @@ class CofoldMachine:
                 stop_reason="the planner escalated",
             )
 
-        state = self._enforce_fan_out(state, log, action)
+        state, action = self._enforce_fan_out(state, log, action)
         return await self._execute_and_judge(state, log, action, decision.diagnosis)
 
     async def _plan(self, state: RunState, log: TrajectoryLog, status):
@@ -250,19 +250,28 @@ class CofoldMachine:
         _ = started
         return result.value, result.usage.total
 
-    def _enforce_fan_out(self, state: RunState, log: TrajectoryLog, action: Action) -> RunState:
-        """Cap a single step's variant count before anything is submitted."""
-        if not isinstance(action, PerturbMsa):
-            return state
-        requested = max(1, len(action.max_ali_ladder)) * action.n_replicates
+    def _enforce_fan_out(
+        self, state: RunState, log: TrajectoryLog, action: Action
+    ) -> tuple[RunState, Action]:
+        """Cap a single step's variant count before anything is submitted.
+
+        Returns the action the executor should actually receive. The cap has to
+        be applied to the action itself: the budget check between iterations
+        runs *after* a step's jobs are submitted, so a single planner decision
+        asking for a six-rung ladder with ten replicates would spend sixty
+        predictions before any limit was consulted.
+        """
+        requested = variants_requested(action)
         verdict = cap_fan_out(state.budget, requested)
+        capped = cap_variants(action, state.budget.max_variants_per_step)
         log.emit(
             EventKind.BUDGET,
             state=Stage.EXECUTE.value,
             iteration=state.iteration,
             check=verdict.model_dump(mode="json"),
+            granted=variants_requested(capped),
         )
-        return state
+        return state, capped
 
     async def _execute_and_judge(
         self, state: RunState, log: TrajectoryLog, action: Action, diagnosis: str

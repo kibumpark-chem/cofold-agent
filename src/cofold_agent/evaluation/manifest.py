@@ -18,6 +18,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from ..agents.gates import PEPTIDE_LENGTH
 from ..errors import InvalidInputError, MissingDependencyError, NotFoundError
 from ..types import ChainKind, ChainSpec, TargetSpec
 
@@ -43,6 +44,78 @@ class ManifestChain(BaseModel):
     sequence: str | None = None
     """Filled by ``cofold eval fetch``; absent in the committed manifest."""
     is_peptide: bool = False
+    residue_range: str | None = None
+    """``"start-end"``, 1-based inclusive, into the fetched UniProt sequence.
+
+    A manifest entry often means a fragment of a protein rather than the whole
+    of it -- a peptide resolved in a crystal structure, a single domain. The
+    accession fetches the full chain, so without a range the target silently
+    becomes a different, much larger complex than the one described. The range
+    is the only place that difference can be stated.
+    """
+
+    @property
+    def bounds(self) -> tuple[int, int] | None:
+        """``(start, end)``, 1-based inclusive, or ``None`` for the whole chain."""
+        if self.residue_range is None:
+            return None
+        start, _, end = self.residue_range.partition("-")
+        return int(start), int(end)
+
+    @model_validator(mode="after")
+    def _consistent(self) -> ManifestChain:
+        if self.residue_range is not None:
+            start, _, end = self.residue_range.partition("-")
+            if not (start.isdigit() and end.isdigit()):
+                raise ValueError(
+                    f"chain {self.label}: residue_range must be 'start-end', "
+                    f"1-based inclusive; got {self.residue_range!r}"
+                )
+            lo, hi = int(start), int(end)
+            if lo < 1 or hi < lo:
+                raise ValueError(
+                    f"chain {self.label}: residue_range {self.residue_range!r} is not "
+                    f"a valid 1-based inclusive span"
+                )
+            if hi - lo + 1 != self.length:
+                raise ValueError(
+                    f"chain {self.label}: residue_range {self.residue_range!r} spans "
+                    f"{hi - lo + 1} residues but length is {self.length}"
+                )
+        # The reason this check exists: `is_peptide` loosens every gate
+        # threshold for the whole target, and it does so for every condition
+        # equally -- so a full-length chain wearing the flag inflates the pass
+        # rate without ever showing up as a difference between conditions. It
+        # has to fail at load, not at judgement time.
+        if self.is_peptide and self.length > PEPTIDE_LENGTH:
+            raise ValueError(
+                f"chain {self.label} is marked is_peptide but is {self.length} residues "
+                f"(> {PEPTIDE_LENGTH}); give it a residue_range that cuts the peptide out "
+                f"of its parent, or drop the flag"
+            )
+        return self
+
+    def resolved_sequence(self) -> str:
+        """The sequence this chain actually contributes, range applied."""
+        if self.sequence is None:
+            raise NotFoundError(
+                f"chain {self.label} has no sequence; run `cofold eval fetch`",
+                chain=self.label,
+            )
+        bounds = self.bounds
+        if bounds is None:
+            return self.sequence
+        start, end = bounds
+        if end > len(self.sequence):
+            raise InvalidInputError(
+                f"chain {self.label}: residue_range {self.residue_range!r} runs past the "
+                f"end of {self.uniprot}, which is {len(self.sequence)} residues; the "
+                f"entry may have been revised since the range was recorded",
+                chain=self.label,
+                uniprot=self.uniprot,
+                fetched_length=len(self.sequence),
+            )
+        return self.sequence[start - 1 : end]
 
 
 class ManifestTarget(BaseModel):
@@ -101,7 +174,7 @@ class ManifestTarget(BaseModel):
                 ChainSpec(
                     kind=ChainKind.PROTEIN,
                     label=chain.label,
-                    sequence=chain.sequence,
+                    sequence=chain.resolved_sequence(),
                     is_peptide=chain.is_peptide,
                 )
                 for chain in self.chains

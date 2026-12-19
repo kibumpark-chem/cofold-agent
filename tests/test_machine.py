@@ -12,7 +12,14 @@ from pathlib import Path
 
 import pytest
 
-from cofold_agent.agents.actions import PlannerDecision, VerifierCritique
+from cofold_agent.agents.actions import (
+    PerturbMsa,
+    PlannerDecision,
+    RunDefault,
+    VerifierCritique,
+    cap_variants,
+    variants_requested,
+)
 from cofold_agent.agents.budget import Budget, Spend, cap_fan_out, check
 from cofold_agent.agents.gates import GateThresholds, Regime, SeedObservation, Verdict
 from cofold_agent.agents.machine import CofoldMachine, ExecutionResult
@@ -243,8 +250,46 @@ def test_the_fan_out_cap_clamps_a_single_step():
     assert "per-step cap is 6" in blocked.message
 
 
-async def test_a_perturbation_fan_out_is_recorded(context, tmp_path):
+def test_cap_variants_truncates_the_action_itself():
+    # The regression this guards: the cap used to be computed, logged, and
+    # thrown away, so the executor still received the full ladder. A six-rung
+    # ladder with ten replicates is sixty GPU jobs from one planner decision,
+    # and the next budget check only runs after they are submitted.
+    action = PerturbMsa(
+        justification="single-basin collapse",
+        chain="A",
+        max_ali_ladder=(512, 256, 128, 64, 32, 16),
+        n_replicates=10,
+    )
+    assert variants_requested(action) == 60
+
+    capped = cap_variants(action, 3)
+    assert variants_requested(capped) == 3
+    assert capped.n_replicates == 1
+    # Spread, not the first three: truncating from the front would keep only
+    # the deepest subsamples and drop the shallow end the action is for.
+    assert capped.max_ali_ladder == (512, 128, 16)
+
+
+def test_cap_variants_leaves_a_request_within_the_cap_alone():
+    action = PerturbMsa(justification="x", chain="A", max_ali_ladder=(512, 256), n_replicates=1)
+    assert cap_variants(action, 6) is action
+
+
+def test_cap_variants_ignores_actions_that_submit_one_job():
+    action = RunDefault(justification="baseline")
+    assert variants_requested(action) == 1
+    assert cap_variants(action, 1) is action
+
+
+async def test_a_perturbation_fan_out_is_capped_before_the_executor_sees_it(context, tmp_path):
     path = tmp_path / "t.jsonl"
+    seen = []
+
+    def recording_executor(action, state, ctx):
+        seen.append(action)
+        return ExecutionResult(prediction_name="p1", report=report(), gpu_hours=0.5)
+
     await machine(
         context,
         [
@@ -256,7 +301,11 @@ async def test_a_perturbation_fan_out_is_recorded(context, tmp_path):
             ),
             verifier_reply(),
         ],
+        executor=recording_executor,
     ).run(target(), trajectory_path=path, budget=Budget(max_variants_per_step=6))
+
+    assert seen, "the executor was never called"
+    assert variants_requested(seen[0]) <= 6, "the executor received an uncapped action"
 
     events = TrajectoryLog.read(path)
     caps = [
@@ -267,6 +316,7 @@ async def test_a_perturbation_fan_out_is_recorded(context, tmp_path):
     assert caps, "the fan-out check was not recorded"
     assert caps[0].payload["check"]["used"] == 18
     assert not caps[0].payload["check"]["allowed"]
+    assert caps[0].payload["granted"] == 6
 
 
 def test_budget_checks_are_recorded_even_when_they_pass():

@@ -91,7 +91,13 @@ targets:
     organism: Homo sapiens
     chains:
       - {label: CALM1, uniprot: P0DP23, length: 149}
-      - {label: MLCK_PEPTIDE, uniprot: P11799, length: 20, is_peptide: true}
+      # P11799 is full-length MLCK (1906 aa). The peptide is the segment
+      # resolved as 1CDL chain E -- RRKWQKTGHAVRAIGRLSS, 19 residues, author
+      # numbering 797-815 -- an exact substring of P11799 at 1-based 1731-1749.
+      # Verified against the fetched mmCIF and FASTA, not recalled. Without the
+      # range this target is a 2055-token two-protein complex wearing the
+      # peptide gate thresholds.
+      - {label: MLCK_PEPTIDE, uniprot: P11799, length: 19, residue_range: "1731-1749", is_peptide: true}
     expected_interaction: true
     reference_pdb: 1CDL
     reference_chains: {CALM1: A, MLCK_PEPTIDE: E}

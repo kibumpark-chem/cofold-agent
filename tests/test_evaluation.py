@@ -10,15 +10,24 @@ from __future__ import annotations
 import csv
 import io
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
+from cofold_agent.agents.actions import variants_requested
 from cofold_agent.agents.budget import Budget
 from cofold_agent.agents.gates import GateThresholds, Regime, Verdict
 from cofold_agent.agents.machine import ExecutionResult
 from cofold_agent.errors import InvalidInputError, NotFoundError
-from cofold_agent.evaluation.conditions import ALL_CONDITIONS, ConditionName, build
+from cofold_agent.evaluation.conditions import (
+    ALL_CONDITIONS,
+    ConditionName,
+    ConditionRequest,
+    build,
+)
+from cofold_agent.evaluation.conditions.single_agent import SingleAgent
 from cofold_agent.evaluation.harness import (
     HarnessResult,
     HarnessSettings,
@@ -31,6 +40,7 @@ from cofold_agent.evaluation.manifest import (
     DEFAULT_FIXTURES,
     DEFAULT_MANIFEST,
     Manifest,
+    ManifestChain,
     TargetClass,
     load_manifest,
 )
@@ -52,6 +62,7 @@ from cofold_agent.evaluation.report import (
     to_markdown,
     write_report,
 )
+from cofold_agent.llm.mock import MockLLM
 from cofold_agent.paths import Workspace
 from cofold_agent.runmode import RunMode
 from cofold_agent.tools import ToolContext
@@ -137,6 +148,47 @@ def test_a_target_spec_needs_sequences_to_have_been_fetched(manifest: Manifest):
         manifest.by_id("groel_groes").to_target_spec()
 
 
+# ------------------------------------------- a chain is a fragment or it is not
+def test_a_declared_peptide_longer_than_the_regime_is_refused():
+    # The bug this exists for: a manifest chain naming a full-length accession
+    # while claiming to be a peptide. `is_peptide` loosens every gate threshold
+    # for the whole target and does it for every condition equally, so it
+    # inflates the pass rate without ever showing as a difference between
+    # conditions. It has to fail at load.
+    with pytest.raises(ValidationError, match="is_peptide"):
+        ManifestChain(label="P", uniprot="P11799", length=1906, is_peptide=True)
+
+
+def test_a_residue_range_makes_a_long_accession_a_legal_peptide():
+    chain = ManifestChain(
+        label="P", uniprot="P11799", length=19, residue_range="1731-1749", is_peptide=True
+    )
+    assert chain.bounds == (1731, 1749)
+    assert chain.model_copy(update={"sequence": "X" * 1906}).resolved_sequence() == "X" * 19
+
+
+def test_a_residue_range_must_agree_with_the_declared_length():
+    with pytest.raises(ValidationError, match="spans"):
+        ManifestChain(label="P", uniprot="P11799", length=20, residue_range="1731-1749")
+
+
+def test_a_residue_range_past_the_end_of_the_entry_is_an_error():
+    # UniProt entries are revised. A range recorded against an older one must
+    # say so rather than quietly slicing a shorter, wrong fragment.
+    chain = ManifestChain(
+        label="P", uniprot="P11799", length=19, residue_range="1731-1749", sequence="X" * 200
+    )
+    with pytest.raises(InvalidInputError, match="runs past the end"):
+        chain.resolved_sequence()
+
+
+def test_the_committed_peptide_target_slices_to_the_crystallised_segment(manifest: Manifest):
+    chain = next(
+        c for c in manifest.by_id("calmodulin_mlck_peptide").chains if c.label == "MLCK_PEPTIDE"
+    )
+    assert chain.is_peptide and chain.residue_range == "1731-1749" and chain.length == 19
+
+
 def test_an_unknown_target_id_lists_the_real_ones(manifest: Manifest):
     with pytest.raises(NotFoundError) as excinfo:
         manifest.by_id("not_a_target")
@@ -182,15 +234,27 @@ def test_cassette_keys_are_stable(tmp_path: Path):
 
 
 # ----------------------------------------------------------------- conditions
-def test_all_five_conditions_are_registered():
-    assert len(ALL_CONDITIONS) == 5
+def test_all_six_conditions_are_registered():
+    assert len(ALL_CONDITIONS) == 6
     for name in ALL_CONDITIONS:
         assert build(name).name is name
 
 
 def test_only_the_agent_conditions_use_a_model():
     using = {n.value for n in ALL_CONDITIONS if n.uses_llm}
-    assert using == {"single_agent", "multi_agent_no_playbook", "multi_agent_full"}
+    assert using == {
+        "single_agent_ungated",
+        "single_agent",
+        "multi_agent_no_playbook",
+        "multi_agent_full",
+    }
+
+
+def test_exactly_one_condition_leaves_the_gates_out_of_the_verdict():
+    # The gate ablation needs exactly one ungated arm; if a second one appeared,
+    # "the gates rejected this" would stop being the headline the report claims.
+    ungated = [n.value for n in ALL_CONDITIONS if not n.enforces_gates]
+    assert ungated == ["single_agent_ungated"]
 
 
 def test_exactly_one_condition_uses_the_playbook():
@@ -234,6 +298,113 @@ async def test_the_harness_runs_the_non_agent_conditions_offline(manifest, conte
     assert result.synthetic_cassettes
     scored = [r for r in result.records if r.best_pair is not None]
     assert scored, "nothing was scored, so the cassettes were not found"
+
+
+# ------------------------------------------------ axis (c): roles, and the gates
+def _single_agent_request(manifest, context, replies, *, executor, diagnostics=()):
+    from cofold_agent.llm.mock import MockLLM
+
+    return ConditionRequest(
+        target=manifest.by_id("lysozyme_albumin"),
+        context=context,
+        budget=Budget(max_iterations=4, max_variants_per_step=3),
+        thresholds=GateThresholds(),
+        executor=executor,
+        client=MockLLM(replies),
+        extra={"diagnostics": diagnostics},
+    )
+
+
+async def test_single_agent_is_given_the_same_diagnostics_as_the_machine(manifest, context):
+    # Axis (c) claims to isolate role separation. If this condition planned
+    # without the inspection output the multi-agent machine receives, it would
+    # be a diagnostics ablation wearing a roles label.
+    from .test_machine import planner_reply
+
+    seen = []
+
+    class Recording(MockLLM):
+        def complete(self, messages, *, schema):
+            seen.append("\n".join(m.content for m in messages))
+            return super().complete(messages, schema=schema)
+
+    diagnostics = ({"code": "SHALLOW_MSA", "severity": "warning", "message": "neff is 12"},)
+    request = _single_agent_request(
+        manifest,
+        context,
+        [planner_reply("accept")],
+        executor=lambda a, s, c: ExecutionResult(prediction_name="p", report=None),
+        diagnostics=diagnostics,
+    )
+    request = replace(request, client=Recording([planner_reply("accept")]))
+    await SingleAgent(ConditionName.SINGLE_AGENT).run(request)
+    assert seen and "SHALLOW_MSA" in seen[0], "the diagnostics never reached the planner"
+
+
+async def test_single_agent_caps_its_own_fan_out(manifest, context):
+    from .test_machine import planner_reply
+    from .test_machine import report as score_report
+
+    seen = []
+
+    def recording(action, state, ctx):
+        seen.append(action)
+        return ExecutionResult(prediction_name="p", report=score_report(), gpu_hours=0.1)
+
+    await SingleAgent(ConditionName.SINGLE_AGENT).run(
+        _single_agent_request(
+            manifest,
+            context,
+            [
+                planner_reply(
+                    "perturb_msa",
+                    chain="LYSC",
+                    max_ali_ladder=[512, 256, 128, 64, 32, 16],
+                    n_replicates=10,
+                )
+            ],
+            executor=recording,
+        )
+    )
+    assert seen, "the executor was never called"
+    assert variants_requested(seen[0]) <= 3
+
+
+async def test_the_ungated_condition_honours_the_models_own_accept(manifest, context):
+    # The control for the gates. The model accepts without any attempt having
+    # passed, and the run is recorded as accepted *and* as accepted against the
+    # gates, which is the number this condition exists to produce.
+    from .test_machine import planner_reply
+
+    outcome = await SingleAgent(ConditionName.SINGLE_AGENT_UNGATED).run(
+        _single_agent_request(
+            manifest,
+            context,
+            [planner_reply("accept")],
+            executor=lambda a, s, c: ExecutionResult(prediction_name="p", report=None),
+        )
+    )
+    assert outcome.accepted
+    assert outcome.self_accepted
+    assert not outcome.gates_enforced
+    assert outcome.accepted_against_gates
+
+
+async def test_the_gated_condition_refuses_the_same_accept(manifest, context):
+    # Same model, same reply, same executor: only the gate enforcement differs.
+    from .test_machine import planner_reply
+
+    outcome = await SingleAgent(ConditionName.SINGLE_AGENT).run(
+        _single_agent_request(
+            manifest,
+            context,
+            [planner_reply("accept")],
+            executor=lambda a, s, c: ExecutionResult(prediction_name="p", report=None),
+        )
+    )
+    assert not outcome.accepted
+    assert not outcome.self_accepted
+    assert outcome.gates_enforced
 
 
 async def test_every_condition_is_judged_by_the_same_gates(manifest, context):
@@ -600,8 +771,15 @@ def test_fetch_reaches_the_real_databases(tmp_path):
 def test_the_cli_refuses_agent_conditions_without_fetched_sequences(tmp_path, capsys):
     # The headline condition failing with its reason buried in a CSV is a bad
     # experience; the guard says it up front.
+    #
+    # --sequences points at an empty directory on purpose. Without it the test
+    # reads the repo's own eval/sequences, so it passed only on a checkout
+    # where nobody had run `cofold eval fetch` -- i.e. it went red as soon as
+    # the repo was used for what it is for.
     from cofold_agent.cli import main
 
+    empty = tmp_path / "no-sequences"
+    empty.mkdir()
     code = main(
         [
             "--workspace",
@@ -614,6 +792,8 @@ def test_the_cli_refuses_agent_conditions_without_fetched_sequences(tmp_path, ca
             "mock",
             "--target",
             "groel_groes",
+            "--sequences",
+            str(empty),
             "--out",
             str(tmp_path / "out"),
         ]

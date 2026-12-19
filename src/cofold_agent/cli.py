@@ -73,6 +73,7 @@ def build_parser() -> argparse.ArgumentParser:
     fetch = eval_sub.add_parser("fetch", help="download sequences and reference structures")
     fetch.add_argument("--manifest", metavar="PATH")
     fetch.add_argument("--references", metavar="DIR")
+    fetch.add_argument("--sequences", metavar="DIR", help="default eval/sequences")
     fetch.add_argument("--force", action="store_true")
     run = eval_sub.add_parser("run", help="run conditions over the manifest")
     run.add_argument("--manifest", metavar="PATH")
@@ -84,12 +85,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--fixtures", metavar="DIR", help="cassette directory for replay")
     run.add_argument("--references", metavar="DIR")
+    run.add_argument(
+        "--sequences",
+        metavar="DIR",
+        help="where `cofold eval fetch` put the FASTA files (default eval/sequences)",
+    )
     run.add_argument("--out", metavar="DIR", default="eval_report")
     run.add_argument("--condition", action="append", default=[])
     run.add_argument("--target", action="append", default=[])
     run.add_argument("--provider", help="required for the agent conditions")
     run.add_argument("--model")
-    run.add_argument("--max-iterations", type=int, default=4)
+    run.add_argument(
+        "--gpu-tier",
+        metavar="NAME",
+        help="force every submission onto one tier from the cluster config "
+        "(default: the pipeline picks the smallest that fits, which on some "
+        "sites is a test partition)",
+    )
+    run.add_argument(
+        "--no-inspect",
+        action="store_true",
+        help="skip inspect_target_and_msa; the agent conditions plan without diagnostics",
+    )
+    budget_group = run.add_argument_group(
+        "budget",
+        "Per-run caps. Every condition gets the same ones. Defaults are the "
+        "library defaults, which are deliberately generous; a benchmark sweep "
+        "should set them down.",
+    )
+    budget_group.add_argument("--max-iterations", type=int, default=4)
+    budget_group.add_argument("--max-gpu-hours", type=float, metavar="HOURS")
+    budget_group.add_argument("--max-llm-tokens", type=int, metavar="N")
+    budget_group.add_argument("--max-wall-clock-s", type=float, metavar="SECONDS")
+    budget_group.add_argument("--max-variants-per-step", type=int, metavar="N")
 
     for name, spec in sorted(TOOL_REGISTRY.items()):
         tool = sub.add_parser(name, help=spec.summary, description=spec.summary)
@@ -264,7 +292,12 @@ def _evaluation(args: argparse.Namespace) -> int:
         from .evaluation.fetch import fetch_all
 
         references = Path(args.references) if args.references else DEFAULT_REFERENCES
-        report = fetch_all(manifest, references_dir=references, force=args.force)
+        report = fetch_all(
+            manifest,
+            references_dir=references,
+            sequences_dir=Path(args.sequences) if args.sequences else None,
+            force=args.force,
+        )
         print(report.summary())
         for name, reason in sorted(report.failures.items()):
             print(f"  FAILED {name}: {reason}", file=sys.stderr)
@@ -294,7 +327,8 @@ def _evaluation(args: argparse.Namespace) -> int:
 
     # Pre-flight: the agent conditions build a TargetSpec, which needs the
     # sequences. Saying so here beats one opaque error per run buried in a CSV.
-    resolved = load_sequences(manifest)
+    sequences = Path(args.sequences) if args.sequences else None
+    resolved = load_sequences(manifest, sequences)
     wanted = [t for t in resolved.targets if not args.target or t.id in set(args.target)]
     missing = [target.id for target in wanted if any(not chain.sequence for chain in target.chains)]
     if missing and any(c.uses_llm for c in conditions):
@@ -316,13 +350,24 @@ def _evaluation(args: argparse.Namespace) -> int:
 
     from .agents.budget import Budget
 
+    # Only the caps that were named are overridden, so an unset flag keeps the
+    # library default rather than silently becoming zero or unlimited.
+    caps = {
+        "max_iterations": args.max_iterations,
+        "max_gpu_hours": args.max_gpu_hours,
+        "max_llm_tokens": args.max_llm_tokens,
+        "max_wall_clock_s": args.max_wall_clock_s,
+        "max_variants_per_step": args.max_variants_per_step,
+    }
     settings = HarnessSettings(
         mode=RunMode(args.mode),
         conditions=conditions,
-        budget=Budget(max_iterations=args.max_iterations),
+        budget=Budget(**{k: v for k, v in caps.items() if v is not None}),
         target_ids=tuple(args.target),
         cassette_dir=fixtures,
         references_dir=references,
+        gpu_tier=args.gpu_tier,
+        inspect_targets=not args.no_inspect,
     )
     try:
         context = _context(args)
@@ -330,9 +375,27 @@ def _evaluation(args: argparse.Namespace) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
+    # A mistyped tier should fail here, not once per submission hours into a sweep.
+    if args.gpu_tier:
+        try:
+            known = [tier.name for tier in context.config.gpu_tiers()]
+        except CofoldError as exc:
+            print(f"error: --gpu-tier needs a readable cluster config: {exc}", file=sys.stderr)
+            return EXIT_USAGE
+        if args.gpu_tier not in known:
+            print(
+                f"error: unknown --gpu-tier {args.gpu_tier!r}; this cluster config "
+                f"defines {', '.join(known)}",
+                file=sys.stderr,
+            )
+            return EXIT_USAGE
+
     result = asyncio.run(
         run_harness(
-            settings=settings, context=context, manifest=load_sequences(manifest), client=client
+            settings=settings,
+            context=context,
+            manifest=load_sequences(manifest, sequences),
+            client=client,
         )
     )
     paths = write_report(result, args.out)

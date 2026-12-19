@@ -145,12 +145,38 @@ class RunOutcome(BaseModel):
     escalation_question: str = ""
     stop_reason: str = ""
     used_playbook: bool = True
+    gates_enforced: bool = True
+    self_accepted: bool = False
+    """The model declared the run done and no gate had to agree.
+
+    True only in the ungated control condition. It is recorded rather than
+    inferred, so a reader can separate "the gates accepted this" from "the
+    model accepted this" -- which is the whole measurement that condition
+    exists for.
+    """
     provider: str = ""
     model: str = ""
 
     @property
     def accepted(self) -> bool:
         return self.stage is Stage.ACCEPTED
+
+    @property
+    def gate_verdict(self) -> Verdict | None:
+        """What the gates said, whoever decided the run's outcome."""
+        for attempt in reversed(self.attempts):
+            if attempt.verdict is not None:
+                return attempt.verdict
+        return None
+
+    @property
+    def accepted_against_gates(self) -> bool:
+        """Accepted although the gates rejected the evidence.
+
+        The Goodhart measurement: in the ungated condition this counts the runs
+        a code-enforced verdict would have refused.
+        """
+        return self.self_accepted and self.gate_verdict is not Verdict.ACCEPT
 
     @property
     def schema_validity(self) -> float:

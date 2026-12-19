@@ -23,7 +23,7 @@ from ..agents.budget import Budget
 from ..agents.gates import GateThresholds, Verdict
 from ..agents.machine import ExecutionResult
 from ..agents.state import RunOutcome, Stage
-from ..errors import InvalidInputError
+from ..errors import CofoldError, InvalidInputError
 from ..llm.base import LLMClient
 from ..runmode import RunMode
 from ..scoring.aggregate import ScoreReport
@@ -87,6 +87,21 @@ class HarnessSettings(BaseModel):
     cassette_dir: Path | None = None
     references_dir: Path | None = None
     max_concurrency: int = Field(default=4, ge=1, le=32)
+    gpu_tier: str | None = None
+    """Force every submission onto one tier, by name from the site config.
+
+    ``None`` lets the pipeline choose, which picks the smallest tier a target
+    fits. That is the right default for one-off work and the wrong one for a
+    benchmark: a site may put its small tier on a test partition, and tier
+    choice varying with target size confounds the wall-clock comparison.
+    """
+    inspect_targets: bool = True
+    """Run ``inspect_target_and_msa`` once per target and share its diagnostics.
+
+    Once per *target*, not once per condition: every condition that sees
+    diagnostics must see the same ones, or the ablation measures the inspection
+    rather than the thing being compared.
+    """
 
 
 @dataclass
@@ -115,6 +130,30 @@ def thresholds_for(target: ManifestTarget, settings: HarnessSettings) -> GateThr
         {chain.label: chain.length for chain in target.chains},
         declared_peptides={c.label for c in target.chains if c.is_peptide},
     )
+
+
+def inspect_diagnostics(target: ManifestTarget, context: ToolContext) -> tuple[dict, ...]:
+    """The diagnostics every LLM condition is given for this target.
+
+    Inspection is advisory, so a failure here is not a failed run: an absent
+    MSA cache or a sequence that has not been fetched yields no diagnostics and
+    the conditions plan without them. What matters for the comparison is that
+    whatever comes back is the same for all of them.
+    """
+    from ..tools import run_tool  # noqa: PLC0415 - avoids a cycle at import time
+
+    try:
+        spec = target.to_target_spec()
+    except CofoldError:
+        return ()
+    result = run_tool(
+        "inspect_target_and_msa",
+        {"target": spec.model_dump(mode="json")},
+        context,
+    )
+    if not result.ok or result.data is None:
+        return ()
+    return tuple(d.model_dump(mode="json") for d in result.data.diagnostics)
 
 
 def replay_executor(store: CassetteStore, target_id: str, condition: str) -> Executor:
@@ -151,6 +190,7 @@ async def run_one(
     executor: Executor,
     client: LLMClient | None,
     manifest: Manifest,
+    diagnostics: tuple[dict, ...] = (),
 ) -> RunRecord:
     """One condition on one target."""
     started = time.monotonic()
@@ -165,6 +205,8 @@ async def run_one(
         seeds=manifest.seeds_for(target),
         samples=manifest.samples_for(target),
         references_dir=settings.references_dir,
+        gpu_tier=settings.gpu_tier,
+        extra={"diagnostics": diagnostics},
     )
 
     error = ""
@@ -238,6 +280,11 @@ async def run_harness(
     )
 
     semaphore = asyncio.Semaphore(settings.max_concurrency)
+    needs_diagnostics = settings.inspect_targets and any(c.uses_llm for c in settings.conditions)
+    diagnostics = {
+        target.id: (inspect_diagnostics(target, context) if needs_diagnostics else ())
+        for target in targets
+    }
 
     async def guarded(target: ManifestTarget, condition: ConditionName) -> RunRecord:
         async with semaphore:
@@ -254,6 +301,7 @@ async def run_harness(
                 executor=chosen,
                 client=client,
                 manifest=manifest,
+                diagnostics=diagnostics[target.id],
             )
 
     tasks = [guarded(target, condition) for target in targets for condition in settings.conditions]

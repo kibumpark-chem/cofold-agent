@@ -57,18 +57,28 @@ def finish(
     gpu_hours: float = 0.0,
     stop_reason: str = "",
     used_playbook: bool = False,
+    self_accepted: bool = False,
 ) -> RunOutcome:
-    accepted = any(a.verdict is Verdict.ACCEPT for a in attempts)
+    """Assemble the outcome. ``self_accepted`` is the ungated control's verdict.
+
+    Note what does *not* change when it is set: every attempt still carries the
+    gate verdict, the flags and the scores `judge` computed. Only who gets the
+    last word changes, so the report can count the accepts a code-enforced
+    verdict would have refused.
+    """
+    by_gates = any(a.verdict is Verdict.ACCEPT for a in attempts)
     return RunOutcome(
         run_id=f"{request.target.id}__{name}",
         target_name=request.target.id,
-        stage=Stage.ACCEPTED if accepted else Stage.FAILED,
+        stage=Stage.ACCEPTED if (by_gates or self_accepted) else Stage.FAILED,
         verdict=attempts[-1].verdict if attempts else None,
         attempts=tuple(attempts),
         iterations=len(attempts),
         gpu_hours=gpu_hours,
         stop_reason=stop_reason,
         used_playbook=used_playbook,
+        gates_enforced=not self_accepted,
+        self_accepted=self_accepted,
         provider=request.client.provider if request.client else "none",
         model=request.client.model if request.client else "",
     )
