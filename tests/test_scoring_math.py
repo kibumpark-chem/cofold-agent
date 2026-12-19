@@ -197,10 +197,30 @@ def test_lis_matches_the_hand_computed_transform():
     assert result.lia == 4
 
 
-def test_pae_at_the_cutoff_contributes_zero_but_still_counts():
+def test_pae_exactly_at_the_lis_cutoff_is_excluded():
+    # AFM-LIS masks with `pae_matrix < pae_cutoff`, strictly, so a pair sitting
+    # exactly on the cutoff transforms to 0 and is counted by neither LIA nor
+    # the mean. Verified against flyark/AFM-LIS.
     result = compute_lis(pae_matrix([[12.0, 12.0], [12.0, 12.0]]), CHAINS_2x2, "A", "B")
     assert result.lis == pytest.approx(0.0)
-    assert result.lia == 4, "it passed the cutoff, it just scores nothing"
+    assert result.lia == 0
+
+
+def test_pae_just_inside_the_lis_cutoff_is_included():
+    result = compute_lis(pae_matrix([[11.99, 11.99], [11.99, 11.99]]), CHAINS_2x2, "A", "B")
+    assert result.lia == 4
+    assert result.lis > 0.0
+
+
+def test_the_two_metrics_use_opposite_cutoff_conventions():
+    # Not an inconsistency to tidy up: ipsae2 masks with `<=` and AFM-LIS with
+    # `<`, and each is matched to its own reference rather than to the other.
+    at_cutoff = pae_matrix([[10.0, 10.0], [10.0, 10.0]])
+    ipsae = compute_ipsae(at_cutoff, CHAINS_2x2, "A", "B", pae_cutoff=10.0)
+    assert ipsae.forward.n0_res == 2, "ipSAE includes the boundary"
+
+    lis = compute_lis(at_cutoff, CHAINS_2x2, "A", "B", pae_cutoff=10.0)
+    assert lis.lia == 0, "LIS excludes it"
 
 
 def test_pae_above_the_cutoff_is_excluded():

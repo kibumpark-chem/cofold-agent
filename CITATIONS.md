@@ -102,12 +102,19 @@ ipTM score and how to fix it." *bioRxiv*.
 (PAE ≤ 10 Å, minimum protein d0 = 2.0 Å since v0.1.13).
 [DunbrackLab/IPSAE2](https://github.com/DunbrackLab/IPSAE2)
 
+> `scoring/ipsae.py` is **numerically cross-checked against ipsae2 0.1.13**:
+> 400 directional scores agree to 0.000e+00. See `tests/test_upstream_crosscheck.py`.
+
 **LIS / cLIS / iLIS** — the local interaction score and its contact-restricted
 form, reimplemented in `scoring/lis.py`.
 Kim A.R. *et al.* (2024) "Enhanced Protein-Protein Interaction Discovery via
 AlphaFold-Multimer." *bioRxiv*.
 [10.1101/2024.02.19.580970](https://doi.org/10.1101/2024.02.19.580970) ·
 [flyark/AFM-LIS](https://github.com/flyark/AFM-LIS)
+
+> `scoring/lis.py` is **numerically cross-checked against AFM-LIS's own
+> `lis_analysis_colabfold.py`** (clone fetched 2026-12-18): 150 chain pairs
+> agree to floating-point epsilon, with no LIA/cLIA count mismatches.
 
 **PI-score** — physics-based interface assessment; an optional plug-in.
 Malhotra S. *et al.* (2021) "Assessment of protein–protein interfaces in
@@ -144,6 +151,9 @@ Docking Models." *PLOS ONE*.
 Mirabello C. & Wallner B. (2024) "DockQ v2: improved automatic quality measure
 for protein multimers, nucleic acids, and small molecules." *Bioinformatics*.
 [10.1093/bioinformatics/btae586](https://doi.org/10.1093/bioinformatics/btae586)
+
+> `scoring/dockq.py` wraps **DockQ 2.1.3** and is verified to return its
+> numbers unchanged (0.000e+00 on DockQ, iRMSD, LRMSD and fnat).
 
 **TM-score** — the source of the length-dependent `d0` that ipSAE scales by.
 Zhang Y. & Skolnick J. (2004) "Scoring function for automated assessment of

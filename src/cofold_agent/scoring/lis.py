@@ -6,13 +6,17 @@ that, because it is a prediction *about* the model, not a measurement *of* it.
 
 For a chain pair, over the interchain PAE submatrix:
 
-* **LIA** — how many token pairs have ``PAE <= cutoff`` (default 12 Å).
+* **LIA** — how many token pairs have ``PAE < cutoff`` (default 12 Å). Strict,
+  matching upstream's ``mask = pae_matrix < pae_cutoff``.
 * **LIS** — the mean of ``(cutoff - PAE) / cutoff`` over those pairs, so a pair
   at PAE 0 contributes 1 and one at the cutoff contributes 0.
 * **cLIA** — how many of those pairs are also in *physical contact*,
-  ``Cβ <= 8 Å`` (Cα for glycine, which has no Cβ).
+  ``Cβ < 8 Å`` (Cα for glycine, which has no Cβ). Strict, as upstream.
 * **cLIS** — the same mean, restricted to those contacting pairs.
-* **iLIS** — ``sqrt(LIS * cLIS)``.
+* **iLIS** — ``sqrt(LIS * cLIS)`` computed **per direction**, then averaged.
+  Not ``sqrt(mean(LIS) * mean(cLIS))``: upstream emits one row per direction
+  and averages the rows, and the two are not equal. Verified against
+  AFM-LIS (flyark/AFM-LIS, ``lis_analysis_colabfold.py``).
 
 The geometric mean is the point: a model can score well on LIS while cLIS is
 zero, and ``sqrt`` of anything times zero is zero. High PAE confidence with no
@@ -117,8 +121,12 @@ def compute_lis(
     forward = pae[np.ix_(index_a, index_b)]
     reverse = pae[np.ix_(index_b, index_a)]
 
-    pass_forward = forward <= pae_cutoff
-    pass_reverse = reverse <= pae_cutoff
+    # Strict, matching upstream's `pae_matrix < pae_cutoff`. A pair sitting
+    # exactly on the cutoff transforms to 0 and is excluded from both the
+    # count and the mean. (ipSAE's cutoff is inclusive -- the two metrics
+    # genuinely differ here, and each is matched to its own reference.)
+    pass_forward = forward < pae_cutoff
+    pass_reverse = reverse < pae_cutoff
 
     lis_forward = _mean_or_zero(_transform(forward[pass_forward], pae_cutoff))
     lis_reverse = _mean_or_zero(_transform(reverse[pass_reverse], pae_cutoff))
@@ -142,7 +150,14 @@ def compute_lis(
         clia = int(keep_forward.sum())
 
     clis = (clis_forward + clis_reverse) / 2.0
-    ilis = float(np.sqrt(max(lis, 0.0) * max(clis, 0.0)))
+    # Per direction, then averaged -- the order upstream uses.
+    ilis = float(
+        (
+            np.sqrt(max(lis_forward, 0.0) * max(clis_forward, 0.0))
+            + np.sqrt(max(lis_reverse, 0.0) * max(clis_reverse, 0.0))
+        )
+        / 2.0
+    )
 
     return LisScores(
         chains=(chain_a, chain_b),

@@ -8,7 +8,7 @@ a small confident interface is not penalised for being small.
 
 Definition implemented here, for a direction A→B:
 
-1. For token *i* in chain A, let ``J(i) = { j in B : PAE[i, j] < pae_cutoff }``
+1. For token *i* in chain A, let ``J(i) = { j in B : PAE[i, j] <= pae_cutoff }``
    and ``n0(i) = |J(i)|``.
 2. ``d0(n) = max(1.24 * cbrt(n - 15) - 1.8, min_d0)`` — the TM-score length
    scaling, floored.
@@ -142,7 +142,10 @@ def _directional(
         )
 
     block = pae[np.ix_(source_index, target_index)]
-    passing = block < pae_cutoff
+    # Inclusive, matching ipsae2's `sub <= pae_cutoff`. Verified against
+    # ipsae2 0.1.13: an exclusive test disagrees with upstream for every
+    # token pair sitting exactly on the cutoff.
+    passing = block <= pae_cutoff
     n0 = passing.sum(axis=1)
 
     # Per-residue d0: one scaling per source token, from its own n0.

@@ -22,3 +22,6 @@ htmlcov/
 uv.lock
 eval/sequences/
 .cofold_workspace/
+
+# Cross-check environments (created by hand, not committed)
+.venv-*/

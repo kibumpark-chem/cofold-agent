@@ -413,6 +413,6 @@ def _token_contact_map(
     coords_b = structure.coords[atoms_b[valid_b]]
     deltas = coords_a[:, None, :] - coords_b[None, :, :]
     distances = np.sqrt((deltas**2).sum(axis=2))
-    block = distances <= cutoff
+    block = distances < cutoff  # strict, as AFM-LIS
     contacts[np.ix_(valid_a, valid_b)] = block
     return contacts

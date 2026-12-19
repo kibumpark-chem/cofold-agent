@@ -528,4 +528,5 @@ def contact_map(
         return np.zeros((len(kept_a), len(kept_b)), dtype=bool), kept_a, kept_b, dropped
     deltas = coords_a[:, None, :] - coords_b[None, :, :]
     distances = np.sqrt((deltas**2).sum(axis=2))
-    return distances <= cutoff, kept_a, kept_b, dropped
+    # Strict, matching AFM-LIS's `distmat < distance_threshold`.
+    return distances < cutoff, kept_a, kept_b, dropped

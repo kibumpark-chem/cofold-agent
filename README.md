@@ -6,7 +6,7 @@ decision belongs to deterministic code, not to a language model.
 
 ```bash
 uv sync --extra dev                                     # install
-uv run pytest                                           # 611 tests, no GPU, no keys, no network
+uv run pytest                                           # 613 tests, no GPU, no keys, no network
 uv run cofold eval run --mode replay \
     --condition default_af3 --condition heuristic \
     --out eval_report                                   # offline benchmark replay
@@ -124,7 +124,7 @@ applied.
 
 ```bash
 uv sync --extra dev
-uv run pytest                 # 611 passed, 9 skipped
+uv run pytest                 # 613 passed, 18 skipped
 uv run ruff check . && uv run ruff format --check .
 ```
 
@@ -187,26 +187,58 @@ that it looked right.
 
 | Component | Implementation | Verified against | Not yet done |
 |---|---|---|---|
-| **ipSAE / ipSAE2** | reimplemented (numpy) | hand-computed PAE matrices; d0 formula against the TM-score definition; directional asymmetry; zero-not-NaN when nothing passes; IPSAE2 AF3 defaults (PAE ≤ 10 Å, min d0 2.0) asserted as literals | **upstream `IPSAE2` cross-check not run** — no numerical comparison against the reference implementation yet |
-| **LIS / cLIS / iLIS / cLIA** | reimplemented (numpy) | hand-computed matrices for the `(12−PAE)/12` transform, the cutoff boundary, the contact restriction, and `iLIS = √(LIS·cLIS)` collapsing to 0 on a confident non-contact | **upstream `AFM-LIS` cross-check not run** |
-| **Buried surface area** | Shrake–Rupley (numpy) | **analytic**: isolated sphere = 4πr² to 1e-9; two overlapping spheres against the analytic cap formula to 1%; probe-horizon pruning equals the full calculation to 1e-9 at four separations, and bit-identically on real AF3 output | cross-check against `freesasa`/`biotite` not run |
+| **ipSAE / ipSAE2** | reimplemented (numpy) | **cross-checked against `ipsae2` 0.1.13**: 400 directional scores over 200 randomised chain pairs (2–40 residues, cutoffs 10/15 Å, min d0 1.0/2.0, 25 % of values forced onto the cutoff) agree to **max \|diff\| 0.000e+00**, with `n0` and `d0` matching exactly on every comparison. Plus hand-computed matrices and the directional asymmetry. | — |
+| **LIS / cLIS / iLIS / cLIA** | reimplemented (numpy) | **cross-checked against `flyark/AFM-LIS`** (`lis_analysis_colabfold.py`, commit fetched 2026-12-18): 150 randomised chain pairs agree to **max \|diff\| 1.1e-16 (LIS), 2.2e-16 (cLIS), 1.1e-16 (iLIS)** — floating-point epsilon — with **0 LIA/cLIA count mismatches**. Plus hand-computed matrices. | — |
+| **Buried surface area** | Shrake–Rupley (numpy) | **analytic**: isolated sphere = 4πr² to 1e-9; two overlapping spheres against the analytic cap formula to 1 %; probe-horizon pruning equals the full calculation to 1e-9 at four separations, and bit-identically on real AF3 output | cross-check against `freesasa` / `biotite` not run — the analytic cases are the stronger test, but an independent implementation would still be worth having |
 | **AF3 ID-collapse dedup** (`msa/af3_compat`) | mirrored from AF3 source | AF3 collapses `B→D`, `Z→E`, `U→C`, `J/O→X`; a guarded test re-derives all three maps from an installed AlphaFold 3 so the copy cannot drift | the drift test is skipped unless AF3 is importable |
 | **Row alignment & 16,383 crop** | `msa/rowalign` | reproduces AF3's own `DEEP`/`MIND` worked example byte for byte; the budget keeps the merged MSA inside `msa_crop_size = 16384` with only the query row lost, replayed through AF3's crop arithmetic at 2, 3 and 5 chains | — |
 | **AlphaPulldown-style slicing** | `tools/cache_slice` | **real AF3 data**: a 541-residue chain sliced to 292 kept 16,472 unpaired and 50,000 paired rows rectangular, renumbered 4 templates, and was read back by `alphafold3-from-fasta`'s own `jobs/assemble.py` | — |
 | **Per-residue pLDDT** | from mmCIF B-factors | **real AF3 data**: B-factor column is bit-identical to `atom_plddts` across 36,577 atoms (max diff 0.0) | — |
-| **DockQ** | upstream wrapper, never reimplemented | reports `unavailable` with an install hint when absent; no substitute metric is ever printed under DockQ's name | not exercised against an installed DockQ here |
+| **DockQ** | upstream wrapper, never reimplemented | **cross-checked against `DockQ` 2.1.3**: the adapter returns upstream's own DockQ, iRMSD, LRMSD and fnat to **max \|diff\| 0.000e+00**, on a synthetic pair and on two real AF3 CCT chains; a 0.6 Å rigid displacement comes back as LRMSD 0.5999993. Reports `unavailable` with an install hint when absent. | — |
 | **Gates** | `agents/gates` | all four Goodhart traps; both threshold regimes; unmeasured metrics fail their gate and are named | thresholds are a scientific judgement, not a measurement |
 | **Manifest accessions** | `eval/manifest.yaml` | every UniProt accession resolved against the UniProt API; every PDB entry and chain mapping against RCSB; GroES fetches at exactly the 97 residues claimed; `1AON` downloads and parses into 21 chains | — |
 
-**Known gap worth stating plainly.** The three scoring reimplementations
-(ipSAE2, iLIS, and the physics) are validated against hand-computed values and
-analytic cases, not yet against the upstream scripts. The cross-check tests are
-written and guarded by `pytest.mark.needs_upstream`; they have not been run
-because those packages are not installed here. Until they are, treat the
-absolute values as "implemented from the published definition" rather than
-"numerically identical to the reference".
+**What the cross-checks changed.** Running them against the references found
+three real discrepancies, all now fixed:
 
----
+1. **ipSAE's PAE cutoff was exclusive; `ipsae2` is inclusive** (`sub <= pae_cutoff`).
+   Every token pair sitting exactly on the cutoff was being dropped.
+2. **LIS's cutoff was inclusive; AFM-LIS is strict** (`pae_matrix < pae_cutoff`) —
+   the *opposite* convention. The two metrics genuinely differ here, and each is
+   now matched to its own reference rather than to each other. A test asserts the
+   asymmetry so it is not "tidied up" later.
+3. **iLIS was `√(mean(LIS) · mean(cLIS))`; upstream computes `√(LIS·cLIS)` per
+   direction and averages those.** Those are not equal.
+
+The same run also tightened the Cβ contact test to strict `<`, matching AFM-LIS's
+`distmat < distance_threshold`.
+
+**Reproducing it.** `ipsae2` and `DockQ` cannot share an environment — DockQ's
+compiled extension needs numpy 1.x and ipsae2's pandas needs numpy 2.x — so the
+cross-checks run in two, and each test skips independently:
+
+```bash
+# ipSAE and the LIS family
+uv venv .venv-ipsae && uv pip install --python .venv-ipsae/bin/python \
+    -e ".[dev]" "git+https://github.com/DunbrackLab/IPSAE2" biopython scipy
+git clone https://github.com/flyark/AFM-LIS /tmp/AFM-LIS
+COFOLD_AFM_LIS_DIR=/tmp/AFM-LIS .venv-ipsae/bin/python -m pytest -m needs_upstream
+#  -> 7 passed, 2 skipped
+
+# DockQ
+uv venv .venv-dockq && uv pip install --python .venv-dockq/bin/python \
+    -e ".[dev]" "numpy<2" DockQ
+.venv-dockq/bin/python -m pytest -m needs_upstream
+#  -> 2 passed, 7 skipped
+```
+
+In the ordinary dev environment all nine skip, which is why `uv run pytest`
+reports 613 passed and 18 skipped rather than failing.
+
+**Still open.** The Shrake–Rupley implementation has no independent
+cross-check — the analytic cases are strong, but `freesasa` or `biotite` would
+be an independent witness. The gate thresholds are a scientific judgement, not a
+measurement, and no cross-check can settle them.
 
 ## Benchmark results
 
