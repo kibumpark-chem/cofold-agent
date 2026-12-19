@@ -19,11 +19,13 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..adapters.af3fasta import Af3Fasta
 from ..agents.budget import Budget
 from ..agents.gates import GateThresholds, Verdict
 from ..agents.machine import ExecutionResult
 from ..agents.state import RunOutcome, Stage
-from ..errors import CofoldError, InvalidInputError
+from ..config import DEFAULT_MIN_POLL_INTERVAL_S
+from ..errors import CofoldError, InvalidInputError, MissingDependencyError
 from ..llm.base import LLMClient
 from ..runmode import RunMode
 from ..scoring.aggregate import ScoreReport
@@ -87,6 +89,8 @@ class HarnessSettings(BaseModel):
     cassette_dir: Path | None = None
     references_dir: Path | None = None
     max_concurrency: int = Field(default=4, ge=1, le=32)
+    live_out_dir: str = "runs"
+    """Workspace-relative directory a live sweep writes predictions into."""
     gpu_tier: str | None = None
     """Force every submission onto one tier, by name from the site config.
 
@@ -129,6 +133,64 @@ def thresholds_for(target: ManifestTarget, settings: HarnessSettings) -> GateThr
     return GateThresholds.for_chain_lengths(
         {chain.label: chain.length for chain in target.chains},
         declared_peptides={c.label for c in target.chains if c.is_peptide},
+    )
+
+
+def require_live_prerequisites(context: ToolContext) -> None:
+    """Refuse a live sweep that cannot submit, before anything is attempted.
+
+    Checked here rather than at the first submission so the failure arrives in
+    one message at the start, not as one error per target an hour in.
+    """
+    missing: list[str] = []
+    config = context.config
+    repo = config.paths.af3_repo if config else None
+    if repo is None:
+        missing.append("paths.af3_repo is not set in the cluster config")
+    elif not Path(repo).is_dir():
+        missing.append(f"paths.af3_repo does not exist: {repo}")
+    if config is None or config.paths.af3_config is None:
+        missing.append("paths.af3_config is not set, so no GPU tier can be resolved")
+    try:
+        context.workspace.root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        missing.append(f"the workspace is not writable: {exc}")
+    if repo is not None and Path(repo).is_dir():
+        try:
+            Af3Fasta(Path(repo), config.paths.af3_config if config else None).command()
+        except CofoldError as exc:
+            missing.append(f"the af3 entry point is unusable: {exc.message}")
+    if missing:
+        raise MissingDependencyError(
+            "a live run cannot start: " + "; ".join(missing),
+            missing=missing,
+            hint="run `cofold config` to see what the cluster config resolves to",
+        )
+
+
+def live_executor(
+    target: ManifestTarget,
+    settings: HarnessSettings,
+    context: ToolContext,
+    manifest: Manifest,
+) -> Executor:
+    """A `LiveExecutor` bound to one target."""
+    from .live import LiveExecutor  # noqa: PLC0415 - keeps the import off the replay path
+
+    config = context.config
+    return LiveExecutor(
+        context=context,
+        target=target,
+        out_dir=context.workspace.ensure_dir(settings.live_out_dir),
+        gpu_tier=settings.gpu_tier,
+        seeds=manifest.seeds_for(target),
+        samples=manifest.samples_for(target),
+        references_dir=settings.references_dir,
+        cache_dir=config.paths.default_msa_cache if config else None,
+        poll_interval_s=(
+            config.scheduler.min_poll_interval_s if config else DEFAULT_MIN_POLL_INTERVAL_S
+        ),
+        max_wait_s=settings.budget.max_wall_clock_s,
     )
 
 
@@ -280,6 +342,11 @@ async def run_harness(
     )
 
     semaphore = asyncio.Semaphore(settings.max_concurrency)
+    live = settings.mode.may_submit
+    if live and executor is None:
+        # Only when this function is the one building the executor. A caller
+        # supplying its own knows how it reaches the cluster, if it does at all.
+        require_live_prerequisites(context)
     needs_diagnostics = settings.inspect_targets and any(c.uses_llm for c in settings.conditions)
     diagnostics = {
         target.id: (inspect_diagnostics(target, context) if needs_diagnostics else ())
@@ -288,8 +355,14 @@ async def run_harness(
 
     async def guarded(target: ManifestTarget, condition: ConditionName) -> RunRecord:
         async with semaphore:
+            # A live run never silently serves a cassette. The whole point of
+            # --mode live is that the numbers come from the cluster, and a
+            # fixture that quietly stood in for a job would be the worst kind
+            # of wrong: plausible, reproducible and meaningless.
             chosen = executor or (
-                replay_executor(store, target.id, condition.value) if store else None
+                live_executor(target, settings, context, manifest)
+                if live
+                else (replay_executor(store, target.id, condition.value) if store else None)
             )
             if chosen is None:
                 raise InvalidInputError("no executor available for this run")

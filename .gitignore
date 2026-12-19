@@ -2,6 +2,10 @@
 *.local.toml
 cofold.cluster.toml
 
+# Local manifests: unpublished targets stay out of the public repo.
+*.local.yaml
+*.local.yml
+
 # Experimental reference structures are fetched, not committed.
 eval/references/
 

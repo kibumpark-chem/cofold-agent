@@ -69,7 +69,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     evaluation = sub.add_parser("eval", help="the evaluation harness")
     eval_sub = evaluation.add_subparsers(dest="eval_command", metavar="SUBCOMMAND")
-    eval_sub.add_parser("targets", help="list the manifest targets")
+    targets = eval_sub.add_parser("targets", help="list the manifest targets")
+    targets.add_argument("--manifest", metavar="PATH")
     fetch = eval_sub.add_parser("fetch", help="download sequences and reference structures")
     fetch.add_argument("--manifest", metavar="PATH")
     fetch.add_argument("--references", metavar="DIR")
@@ -306,7 +307,18 @@ def _evaluation(args: argparse.Namespace) -> int:
     # command == "run"
     from .evaluation.fetch import load_sequences
 
-    fixtures = Path(args.fixtures) if args.fixtures else DEFAULT_FIXTURES
+    mode = RunMode(args.mode)
+    # A live sweep gets no cassette directory at all, so there is nothing for
+    # it to fall back to. --fixtures alongside --mode live is a contradiction,
+    # not a preference, and saying so beats quietly honouring one of them.
+    if mode.may_submit and args.fixtures:
+        print(
+            "error: --fixtures is for replay; --mode live submits real jobs and "
+            "never serves recorded outcomes",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    fixtures = None if mode.may_submit else (Path(args.fixtures or DEFAULT_FIXTURES))
     references = Path(args.references) if args.references else DEFAULT_REFERENCES
     conditions = (
         tuple(ConditionName(c) for c in args.condition) if args.condition else ALL_CONDITIONS
@@ -360,7 +372,7 @@ def _evaluation(args: argparse.Namespace) -> int:
         "max_variants_per_step": args.max_variants_per_step,
     }
     settings = HarnessSettings(
-        mode=RunMode(args.mode),
+        mode=mode,
         conditions=conditions,
         budget=Budget(**{k: v for k, v in caps.items() if v is not None}),
         target_ids=tuple(args.target),

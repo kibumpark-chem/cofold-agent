@@ -33,6 +33,13 @@ class TargetClass(str, Enum):
     MULTI_STATE = "multi_state"
     DECOY_NON_INTERACTOR = "decoy_non_interactor"
     PULLDOWN_REPEAT = "pulldown_repeat"
+    CACHE_REUSE_CONTROL = "cache_reuse_control"
+    """Same chains, more than one reference. Measures variance and cache reuse.
+
+    Distinct from ``multi_state``, which claims the two references differ
+    enough to test conformational choice -- a claim that has to be measured
+    before it is made.
+    """
 
 
 class ManifestChain(BaseModel):

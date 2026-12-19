@@ -20,7 +20,7 @@ from cofold_agent.agents.actions import variants_requested
 from cofold_agent.agents.budget import Budget
 from cofold_agent.agents.gates import GateThresholds, Regime, Verdict
 from cofold_agent.agents.machine import ExecutionResult
-from cofold_agent.errors import InvalidInputError, NotFoundError
+from cofold_agent.errors import InvalidInputError, MissingDependencyError, NotFoundError
 from cofold_agent.evaluation.conditions import (
     ALL_CONDITIONS,
     ConditionName,
@@ -111,14 +111,35 @@ def test_reference_chain_maps_point_at_real_labels(manifest: Manifest):
             assert set(target.reference_chains) <= set(target.chain_labels)
 
 
-def test_the_multi_state_pair_shares_its_sequences(manifest: Manifest):
-    # Two conformational states of the same complex: identical chains, two
-    # references. A method blind to one of them is blind to the biology.
+def test_the_paired_haemoglobin_entries_share_their_sequences(manifest: Manifest):
+    # Identical chains, two references. These were written as a multi-state
+    # test and measured as a near-duplicate pair: DockQ 0.950 and iRMSD
+    # 0.455 A between 1HHO(A,B) and 2HHB(A,B), because the alpha1-beta1
+    # interface hardly moves between the R and T states. They are kept as a
+    # reproducibility and cache-reuse control, and the class says so.
     t_state = manifest.by_id("hemoglobin_t_state")
     r_state = manifest.by_id("hemoglobin_r_state")
     assert [c.uniprot for c in t_state.chains] == [c.uniprot for c in r_state.chains]
     assert t_state.reference_pdb != r_state.reference_pdb
-    assert t_state.conformational_partner == r_state.id
+    assert t_state.target_class is TargetClass.CACHE_REUSE_CONTROL
+    assert r_state.target_class is TargetClass.CACHE_REUSE_CONTROL
+
+
+def test_no_target_claims_to_be_multi_state_without_a_measured_difference(manifest: Manifest):
+    # The guard on the mistake this class of target invites: declaring two
+    # references a conformational switch without checking that they differ.
+    # Any entry carrying `conformational_partner` is making that claim, so it
+    # has to be reciprocated and both ends must be classed multi_state.
+    for target in manifest.targets:
+        partner_id = target.conformational_partner
+        if partner_id is None:
+            continue
+        partner = manifest.by_id(partner_id)
+        assert partner.conformational_partner == target.id, (
+            f"{target.id} names {partner_id} as its conformational partner, "
+            f"but the claim is not reciprocated"
+        )
+        assert target.target_class is TargetClass.MULTI_STATE
 
 
 def test_shared_chains_create_real_reuse_opportunities(manifest: Manifest):
@@ -405,6 +426,101 @@ async def test_the_gated_condition_refuses_the_same_accept(manifest, context):
     assert not outcome.accepted
     assert not outcome.self_accepted
     assert outcome.gates_enforced
+
+
+# ------------------------------------------------- live mode never replays
+async def test_live_mode_refuses_to_serve_fixtures(manifest, tmp_path):
+    # The failure this prevents is the quiet one: a sweep labelled `live`
+    # whose numbers came from synthetic cassettes would be plausible,
+    # reproducible and meaningless. Live must reach the live prerequisites and
+    # stop there, never reach for a cassette.
+    workspace = Workspace(tmp_path / "ws")
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    live_context = ToolContext(workspace=workspace, run_mode=RunMode.LIVE)
+    settings = HarnessSettings(
+        mode=RunMode.LIVE,
+        conditions=(ConditionName.DEFAULT_AF3,),
+        cassette_dir=DEFAULT_FIXTURES,  # present, and must be ignored
+        target_ids=("lysozyme_groes",),
+    )
+    with pytest.raises(MissingDependencyError, match="a live run cannot start"):
+        await run_harness(settings=settings, context=live_context, manifest=manifest)
+
+
+async def test_live_mode_with_an_explicit_executor_still_does_not_replay(manifest, tmp_path):
+    # An injected executor is the one legitimate way to drive live mode in a
+    # test. Even then the cassette store must not be consulted.
+    workspace = Workspace(tmp_path / "ws")
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    live_context = ToolContext(workspace=workspace, run_mode=RunMode.LIVE)
+    seen = []
+
+    def executor(action, state, ctx):
+        seen.append(action)
+        from .test_machine import report
+
+        return ExecutionResult(prediction_name="p", report=report(), gpu_hours=0.25)
+
+    settings = HarnessSettings(
+        mode=RunMode.LIVE,
+        conditions=(ConditionName.DEFAULT_AF3,),
+        cassette_dir=DEFAULT_FIXTURES,
+        target_ids=("lysozyme_groes",),
+    )
+    import cofold_agent.evaluation.harness as harness_module
+
+    calls = []
+    original = harness_module.replay_executor
+
+    def spy(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    harness_module.replay_executor = spy
+    try:
+        result = await run_harness(
+            settings=settings, context=live_context, manifest=manifest, executor=executor
+        )
+    finally:
+        harness_module.replay_executor = original
+
+    assert seen, "the injected executor was never used"
+    assert not calls, "live mode reached for the cassette store"
+    assert result.records[0].outcome.gpu_hours == pytest.approx(0.25)
+
+
+def test_the_cli_refuses_fixtures_alongside_live(tmp_path, capsys):
+    from cofold_agent.cli import main
+
+    code = main(
+        [
+            "--workspace",
+            str(tmp_path / "ws"),
+            "eval",
+            "run",
+            "--mode",
+            "live",
+            "--fixtures",
+            str(DEFAULT_FIXTURES),
+            "--condition",
+            "default_af3",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 2
+    assert "--fixtures is for replay" in capsys.readouterr().err
+
+
+def test_a_live_run_without_a_cluster_config_names_what_is_missing(tmp_path):
+    from cofold_agent.evaluation.harness import require_live_prerequisites
+
+    workspace = Workspace(tmp_path / "ws")
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    bare = ToolContext(workspace=workspace, run_mode=RunMode.LIVE)
+    with pytest.raises(MissingDependencyError) as excinfo:
+        require_live_prerequisites(bare)
+    assert "af3_repo" in str(excinfo.value)
 
 
 async def test_every_condition_is_judged_by_the_same_gates(manifest, context):
