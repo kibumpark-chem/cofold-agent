@@ -184,7 +184,7 @@ that actually submits still needs a real workspace, and says so when it reaches
 the tool that needs it."""
 
 
-def _context(args: argparse.Namespace) -> ToolContext:
+def _context(args: argparse.Namespace, *, run_mode: RunMode | None = None) -> ToolContext:
     from .paths import Workspace
 
     config = load_cluster_config(args.cluster_config, allow_missing=True)
@@ -200,7 +200,7 @@ def _context(args: argparse.Namespace) -> ToolContext:
     chosen = args.workspace or config.paths.workspace or FALLBACK_WORKSPACE
     workspace = Workspace(chosen, roots)
     workspace.root.mkdir(parents=True, exist_ok=True)
-    mode = RunMode(args.run_mode) if args.run_mode else default_run_mode()
+    mode = RunMode(args.run_mode) if args.run_mode else (run_mode or default_run_mode())
     return ToolContext(workspace=workspace, run_mode=mode, config=config)
 
 
@@ -381,8 +381,19 @@ def _evaluation(args: argparse.Namespace) -> int:
         gpu_tier=args.gpu_tier,
         inspect_targets=not args.no_inspect,
     )
+    # `--mode live` is a statement that this sweep submits jobs, so it decides
+    # the tool-layer run mode too. Leaving that to the separate --run-mode flag
+    # (which defaults to the safe dry_run) meant a live sweep wrote every AF3
+    # input and then refused to submit it, once per target.
+    if mode.may_submit and args.run_mode and not RunMode(args.run_mode).may_submit:
+        print(
+            f"error: --mode live submits jobs, but --run-mode {args.run_mode} may not. "
+            f"Drop --run-mode, or use --mode replay to rehearse without submitting.",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
     try:
-        context = _context(args)
+        context = _context(args, run_mode=RunMode.LIVE if mode.may_submit else None)
     except CofoldError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE

@@ -67,6 +67,13 @@ def finish(
     verdict would have refused.
     """
     by_gates = any(a.verdict is Verdict.ACCEPT for a in attempts)
+    # A condition that ends with a failed attempt says what failed. The old
+    # text described the *policy* ("single shot; no retry by design") and hid
+    # the typed error underneath it, so a run that never reached the GPU was
+    # indistinguishable in the report from one that ran and scored badly.
+    failure = next((a.error for a in reversed(attempts) if a.error), "")
+    if failure and not by_gates:
+        stop_reason = f"{stop_reason}; failed: {failure}" if stop_reason else f"failed: {failure}"
     return RunOutcome(
         run_id=f"{request.target.id}__{name}",
         target_name=request.target.id,

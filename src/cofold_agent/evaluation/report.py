@@ -56,6 +56,7 @@ CSV_COLUMNS = (
     "wall_clock_s",
     "schema_validity",
     "stop_reason",
+    "error",
 )
 
 
@@ -177,6 +178,7 @@ def to_csv(result: HarnessResult) -> str:
                 f"{record.wall_clock_s:.2f}",
                 _pct(record.reliability.schema_validity),
                 record.outcome.stop_reason,
+                record.failure,
             ]
         )
     return buffer.getvalue()
@@ -263,6 +265,25 @@ def to_markdown(result: HarnessResult) -> str:
             f" {_pct(reliability.scheduler_recovery_rate)} |"
             f" {_pct(reliability.cache_hit_rate)} |"
         )
+
+    # Failures first: a table of zeroes with no explanation is the report
+    # telling you nothing happened without telling you why.
+    failed = [record for record in result.records if record.failure]
+    if failed:
+        lines += [
+            "",
+            "## Runs that failed",
+            "",
+            f"{len(failed)} of {len(result.records)} runs produced no score. These are not"
+            " low scores -- they are runs that did not complete, and the reason each one"
+            " gives is the typed error from the tool that stopped.",
+            "",
+            "| Condition | Target | Error |",
+            "|---|---|---|",
+        ]
+        for record in failed:
+            reason = record.failure.replace("|", "\\|")
+            lines.append(f"| `{record.condition}` | {record.target} | {reason} |")
 
     missing = accuracy_for(result.records).unavailable
     if missing:

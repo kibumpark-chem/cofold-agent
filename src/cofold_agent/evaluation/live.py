@@ -96,6 +96,8 @@ class LiveExecutor:
     max_wait_s: float = DEFAULT_MAX_WAIT_S
     score_seeds: bool = True
     """Score one model per seed, so the multi-seed consensus gate has evidence."""
+    startup_grace_polls: int = 3
+    """How many polls a just-submitted prediction may stay invisible for."""
 
     tool: Callable[[str, dict, ToolContext], Any] = run_tool
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -383,6 +385,17 @@ class LiveExecutor:
         job = submitted.data
         self.submissions.append(job.prediction_name)
 
+        # `run_af3_job` reports a non-zero exit as data, not as a failure: the
+        # tool ran, the pipeline refused. Without this check the executor would
+        # poll for hours for a job that was never queued.
+        if not job.submitted:
+            detail = (job.stderr_tail or "").strip() or f"af3 exited {job.exit_code}"
+            return ExecutionResult(
+                prediction_name=job.prediction_name,
+                cropped_chains=cropped_chains,
+                error=f"{job.prediction_name} was not submitted: {detail}",
+            )
+
         waited = await self._wait(job.prediction_name)
         if not waited.done:
             failure = f" ({waited.failure})" if waited.failure else ""
@@ -433,6 +446,7 @@ class LiveExecutor:
         started_running: float | None = None
         last_seen = self.clock()
         deadline = self.clock() + self.max_wait_s
+        invisible = 0
 
         while True:
             result = self.tool(
@@ -441,11 +455,29 @@ class LiveExecutor:
                 self.context,
             )
             now = self.clock()
-            if not result.ok or result.data is None:
-                return WaitOutcome(state="UNKNOWN", detail=self._why(result, "polling"))
-            status = next((p for p in result.data.predictions if p.name == name), None)
-            if status is None:
-                return WaitOutcome(state="UNKNOWN", detail=f"{name} is not in the results folder")
+            # A just-submitted prediction is not instantly visible: the
+            # pipeline writes `_pipeline/` and its first status file after the
+            # submitting command returns, and on a shared filesystem that can
+            # lag by seconds. Giving up on the first poll would turn a race
+            # into a failed run, so an unseen prediction is tolerated for a
+            # bounded number of polls before it counts as missing.
+            if not result.ok or result.data is None or not self._seen(result.data, name):
+                invisible += 1
+                why = (
+                    self._why(result, "polling")
+                    if not result.ok
+                    else f"{name} has not appeared in the results folder yet"
+                )
+                if invisible > self.startup_grace_polls or now >= deadline:
+                    return WaitOutcome(
+                        state="UNKNOWN",
+                        detail=f"{why} (after {invisible} polls)",
+                    )
+                last_seen = now
+                await self.sleep(self.poll_interval_s)
+                continue
+            invisible = 0
+            status = self._seen(result.data, name)
 
             if status.state == "RUNNING" and started_running is None:
                 started_running = last_seen
@@ -470,6 +502,11 @@ class LiveExecutor:
 
             last_seen = now
             await self.sleep(self._next_poll_in(result.data))
+
+    @staticmethod
+    def _seen(monitor, name: str):
+        """The status for ``name``, or ``None`` if the pipeline has not written it."""
+        return next((p for p in monitor.predictions if p.name == name), None)
 
     def _next_poll_in(self, monitor) -> float:
         """How long to wait before looking again.

@@ -151,11 +151,22 @@ def executor(context, manifest, tools, out_dir, clock, **kwargs) -> LiveExecutor
     )
 
 
-def submitted(name: str = PREDICTION, chains=("CALM1", "MLCK_PEPTIDE")) -> SimpleNamespace:
+def submitted(
+    name: str = PREDICTION,
+    chains=("CALM1", "MLCK_PEPTIDE"),
+    *,
+    was_submitted: bool = True,
+    exit_code: int = 0,
+    stderr_tail: str = "",
+) -> SimpleNamespace:
+    """A run_af3_job answer, shaped like the real RunAF3Out."""
     return ok(
         SimpleNamespace(
             prediction_name=name,
             chain_ids={label: chr(ord("A") + i) for i, label in enumerate(chains)},
+            submitted=was_submitted,
+            exit_code=exit_code,
+            stderr_tail=stderr_tail,
         )
     )
 
@@ -294,6 +305,61 @@ async def test_a_finished_prediction_with_no_model_file_says_so(context, manifes
     )
     assert not result.ok
     assert "nothing scorable" in result.error
+
+
+async def test_a_job_the_pipeline_refused_is_not_polled_for(context, manifest, tmp_path):
+    # `run_af3_job` reports a non-zero exit as data, not as a failed tool call:
+    # the tool ran, the pipeline refused. Without noticing, the executor would
+    # poll for hours for a job that was never queued.
+    clock = FakeClock()
+    tools = Tools(
+        run_af3_job=submitted(
+            was_submitted=False, exit_code=1, stderr_tail="error: no such GPU tier 'turbo'"
+        )
+    )
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok
+    assert "was not submitted" in result.error
+    assert "no such GPU tier" in result.error
+    assert "monitor_slurm_job" not in tools.names()
+    assert clock.slept == []
+
+
+async def test_a_prediction_not_yet_on_disk_is_waited_for_not_failed(context, manifest, tmp_path):
+    # The pipeline writes _pipeline/ and the first status file after the
+    # submitting command returns, and on a shared filesystem that lags. Giving
+    # up on the first poll would turn a race into a failed run.
+    clock = FakeClock()
+    out = tmp_path / "runs"
+    write_outputs(out)
+    tools = Tools(
+        run_af3_job=submitted(),
+        monitor_slurm_job=[
+            monitor(),  # results folder exists but holds nothing yet
+            monitor(),
+            monitor(status("RUNNING")),
+            monitor(status("DONE")),
+        ],
+        score_complex_interface=ok(report()),
+    )
+    result = await executor(context, manifest, tools, out, clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert result.ok, result.error
+
+
+async def test_a_prediction_that_never_appears_gives_up_with_a_reason(context, manifest, tmp_path):
+    clock = FakeClock()
+    tools = Tools(run_af3_job=submitted(), monitor_slurm_job=monitor())
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok
+    assert "has not appeared in the results folder" in result.error
+    # Bounded: the grace period is polls, not forever.
+    assert len(clock.slept) == 3
 
 
 # ----------------------------------------------------------------- slice/trim

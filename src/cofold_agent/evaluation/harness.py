@@ -63,6 +63,19 @@ class RunRecord:
         return self.accepted and not self.expected_interaction
 
     @property
+    def failure(self) -> str:
+        """Why this run produced nothing, or an empty string if it ran.
+
+        `error` holds an exception the sweep caught; an attempt's own `error`
+        holds the typed tool failure, which is the usual case and the one that
+        used to be invisible -- a run that never reached the GPU looked exactly
+        like one that ran and scored badly.
+        """
+        if self.error:
+            return self.error
+        return next((a.error for a in reversed(self.outcome.attempts) if a.error), "")
+
+    @property
     def best_pair(self):
         """The scores to report for this run.
 
@@ -144,6 +157,15 @@ def require_live_prerequisites(context: ToolContext) -> None:
     """
     missing: list[str] = []
     config = context.config
+    # The trap this closes: the harness mode and the tool-layer run mode are
+    # two different switches. A sweep started with --mode live but a DRY_RUN
+    # tool context writes its AF3 input, then refuses to submit it, once per
+    # target -- an error that looks like a scheduler problem and is not.
+    if not context.run_mode.may_submit:
+        missing.append(
+            f"the tool run mode is {context.run_mode.value}, which may not submit; "
+            f"pass --run-mode live or set COFOLD_RUN_MODE=live"
+        )
     repo = config.paths.af3_repo if config else None
     if repo is None:
         missing.append("paths.af3_repo is not set in the cluster config")

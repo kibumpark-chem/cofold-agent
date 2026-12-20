@@ -523,6 +523,106 @@ def test_a_live_run_without_a_cluster_config_names_what_is_missing(tmp_path):
     assert "af3_repo" in str(excinfo.value)
 
 
+def test_a_live_sweep_refuses_a_run_mode_that_cannot_submit(tmp_path):
+    # The smoke-test bug, pinned. `--mode live` sets the harness mode; the tool
+    # layer takes its run mode from a *different* switch that defaults to the
+    # safe dry_run. The mismatch wrote the AF3 input, then refused to submit
+    # it, once per target -- and the report blamed "single shot; no retry by
+    # design". It has to fail once, up front, naming the fix.
+    from cofold_agent.evaluation.harness import require_live_prerequisites
+
+    workspace = Workspace(tmp_path / "ws")
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    dry = ToolContext(workspace=workspace, run_mode=RunMode.DRY_RUN)
+    with pytest.raises(MissingDependencyError) as excinfo:
+        require_live_prerequisites(dry)
+    message = str(excinfo.value)
+    assert "may not submit" in message
+    assert "COFOLD_RUN_MODE=live" in message
+
+
+def test_the_cli_refuses_live_with_a_non_submitting_run_mode(tmp_path, capsys):
+    from cofold_agent.cli import main
+
+    code = main(
+        [
+            "--run-mode",
+            "dry_run",
+            "--workspace",
+            str(tmp_path / "ws"),
+            "eval",
+            "run",
+            "--mode",
+            "live",
+            "--condition",
+            "default_af3",
+            "--out",
+            str(tmp_path / "out"),
+        ]
+    )
+    assert code == 2
+    stderr = capsys.readouterr().err
+    assert "--mode live submits jobs" in stderr
+    assert "--run-mode dry_run may not" in stderr
+
+
+async def test_a_failed_attempt_says_what_failed_not_what_the_policy_was(manifest, context):
+    # default_af3 reported its *policy* as the stop reason, so a run that never
+    # reached the GPU read exactly like one that ran and scored badly.
+    def broken(action, state, ctx):
+        return ExecutionResult(
+            error="submitting default failed: INVALID_INPUT: run_mode dry_run may not submit jobs"
+        )
+
+    settings = HarnessSettings(
+        mode=RunMode.REPLAY,
+        conditions=(ConditionName.DEFAULT_AF3,),
+        cassette_dir=DEFAULT_FIXTURES,
+        target_ids=("lysozyme_groes",),
+    )
+    result = await run_harness(
+        settings=settings, context=context, manifest=manifest, executor=broken
+    )
+    record = result.records[0]
+    assert "INVALID_INPUT" in record.outcome.stop_reason
+    assert "no retry by design" in record.outcome.stop_reason, "the policy is still worth saying"
+    assert "may not submit jobs" in record.failure
+
+
+async def test_a_failure_reaches_both_the_csv_and_the_report(manifest, context):
+    def broken(action, state, ctx):
+        return ExecutionResult(error="MISSING_DEPENDENCY: mafft is not on PATH")
+
+    settings = HarnessSettings(
+        mode=RunMode.REPLAY,
+        conditions=(ConditionName.DEFAULT_AF3,),
+        cassette_dir=DEFAULT_FIXTURES,
+        target_ids=("lysozyme_groes",),
+    )
+    result = await run_harness(
+        settings=settings, context=context, manifest=manifest, executor=broken
+    )
+
+    rows = list(csv.reader(io.StringIO(to_csv(result))))
+    assert rows[0][-1] == "error"
+    assert "mafft is not on PATH" in rows[1][-1]
+
+    markdown = to_markdown(result)
+    assert "## Runs that failed" in markdown
+    assert "mafft is not on PATH" in markdown
+
+
+async def test_a_report_with_no_failures_has_no_failures_section(manifest, context):
+    settings = HarnessSettings(
+        mode=RunMode.REPLAY,
+        conditions=(ConditionName.DEFAULT_AF3,),
+        cassette_dir=DEFAULT_FIXTURES,
+        target_ids=("lysozyme_albumin",),
+    )
+    result = await run_harness(settings=settings, context=context, manifest=manifest)
+    assert "## Runs that failed" not in to_markdown(result)
+
+
 async def test_every_condition_is_judged_by_the_same_gates(manifest, context):
     # A condition cannot award itself an accept; that is the only way the
     # comparison means anything.
