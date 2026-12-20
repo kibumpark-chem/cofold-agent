@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -184,7 +185,12 @@ that actually submits still needs a real workspace, and says so when it reaches
 the tool that needs it."""
 
 
-def _context(args: argparse.Namespace, *, run_mode: RunMode | None = None) -> ToolContext:
+def _context(
+    args: argparse.Namespace,
+    *,
+    run_mode: RunMode | None = None,
+    extra_read_roots: Sequence[Path] = (),
+) -> ToolContext:
     from .paths import Workspace
 
     config = load_cluster_config(args.cluster_config, allow_missing=True)
@@ -194,6 +200,7 @@ def _context(args: argparse.Namespace, *, run_mode: RunMode | None = None) -> To
             config.paths.af3_repo,
             config.paths.orthopair_repo,
             config.paths.default_msa_cache,
+            *extra_read_roots,
         )
         if path is not None
     ]
@@ -393,7 +400,14 @@ def _evaluation(args: argparse.Namespace) -> int:
         )
         return EXIT_USAGE
     try:
-        context = _context(args, run_mode=RunMode.LIVE if mode.may_submit else None)
+        # Reference structures live in the repo, outside the workspace. Without
+        # this they are refused as a path escape and the *whole* score is lost,
+        # not just DockQ -- every target that has a reference scores nothing.
+        context = _context(
+            args,
+            run_mode=RunMode.LIVE if mode.may_submit else None,
+            extra_read_roots=(references,),
+        )
     except CofoldError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE

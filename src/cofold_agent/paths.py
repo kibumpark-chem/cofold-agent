@@ -126,6 +126,14 @@ class Workspace:
             return False
         return True
 
+    def can_read(self, candidate: str | os.PathLike[str]) -> bool:
+        """True if ``candidate`` exists and this run is allowed to read it."""
+        try:
+            self.resolve_readable(candidate)
+        except (PathEscapeError, InvalidInputError, NotFoundError):
+            return False
+        return True
+
     def with_read_root(self, extra: str | os.PathLike[str]) -> Workspace:
         """A copy of this workspace with one more readable directory."""
         return Workspace(self.root, (*self.read_roots, real(extra)))

@@ -751,17 +751,51 @@ async def test_a_fetched_reference_is_handed_to_the_scorer_with_a_chain_map(
     references = tmp_path / "refs"
     references.mkdir()
     (references / "1cdl.cif").write_text("data_1CDL\n")
+    # References live outside the workspace, so the run has to be allowed to
+    # read them. Without this the sandbox refuses the path and the whole score
+    # is lost -- not just DockQ.
+    readable = ToolContext(
+        workspace=context.workspace.with_read_root(references),
+        run_mode=context.run_mode,
+        config=context.config,
+    )
     tools = Tools(
         run_af3_job=submitted(),
         monitor_slurm_job=monitor(status("DONE")),
         score_complex_interface=ok(report()),
     )
-    await executor(context, manifest, tools, out, clock, references_dir=references)(
-        RunDefault(justification="x"), None, context
+    await executor(readable, manifest, tools, out, clock, references_dir=references)(
+        RunDefault(justification="x"), None, readable
     )
     scored = tools.payloads("score_complex_interface")[0]
     assert scored["reference"].endswith("1cdl.cif")
     assert scored["chain_map"] == {"A": "A", "B": "E"}
+
+
+async def test_a_reference_outside_the_sandbox_costs_dockq_not_the_whole_score(
+    context, manifest, tmp_path
+):
+    # smoke_05: every file af3 wrote was exactly where the executor looked, and
+    # the run still reported "produced nothing scorable" -- because the
+    # reference mmCIF lives in the repo, outside the workspace, so the scorer
+    # was refused before it read anything. The model's own numbers are still
+    # worth having; the report explains the missing DockQ.
+    clock = FakeClock()
+    out = tmp_path / "runs"
+    write_outputs(out)
+    outside = tmp_path / "unreachable"
+    outside.mkdir()
+    (outside / "1cdl.cif").write_text("data_1CDL\n")
+    tools = Tools(
+        run_af3_job=submitted(),
+        monitor_slurm_job=monitor(status("DONE")),
+        score_complex_interface=ok(report()),
+    )
+    result = await executor(context, manifest, tools, out, clock, references_dir=outside)(
+        RunDefault(justification="x"), None, context
+    )
+    assert result.ok, "the score survives an unreadable reference"
+    assert "reference" not in tools.payloads("score_complex_interface")[0]
 
 
 async def test_no_reference_means_no_dockq_request(context, manifest, tmp_path):

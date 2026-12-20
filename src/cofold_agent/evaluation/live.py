@@ -616,8 +616,12 @@ class LiveExecutor:
             payload["summary"] = str(summary)
         if residue_maps:
             payload["residue_maps"] = residue_maps
+        # A reference is an optional extra. If this run may not read it -- it
+        # lives outside the sandbox, or was never fetched -- the model's own
+        # scores are still worth having, and the report explains the missing
+        # DockQ. Attaching it blindly cost the entire score, not just DockQ.
         reference = self.target.reference_path(self.references_dir)
-        if reference and reference.is_file():
+        if reference and self.context.workspace.can_read(reference):
             payload["reference"] = str(reference)
             mapping = {
                 chain_ids[label]: ref
