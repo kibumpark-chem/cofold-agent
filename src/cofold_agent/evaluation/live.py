@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..adapters.af3fasta import cache_key
+from ..adapters.af3fasta import Af3Fasta, cache_key
 from ..agents.actions import (
     Accept,
     Action,
@@ -91,7 +91,14 @@ class LiveExecutor:
     seeds: int = 1
     samples: int = 5
     references_dir: Path | None = None
-    cache_dir: Path | None = None
+    shared_cache_dir: Path | None = None
+    """A cross-project monomer cache, offered to ``af3`` as an extra source.
+
+    Not where this sweep's own MSAs land: ``af3`` writes those into the results
+    folder's ``_pipeline/msa_cache`` and looks there first, so runs sharing an
+    output directory reuse each other with no flag at all. This one is the
+    optional head start from work done elsewhere.
+    """
     poll_interval_s: float = DEFAULT_MIN_POLL_INTERVAL_S
     max_wait_s: float = DEFAULT_MAX_WAIT_S
     score_seeds: bool = True
@@ -104,6 +111,22 @@ class LiveExecutor:
     clock: Callable[[], float] = time.monotonic
     submissions: list[str] = field(default_factory=list)
     """Every prediction name this executor submitted, in order. Provenance."""
+
+    @property
+    def working_cache(self) -> Path:
+        """Where ``af3`` puts this sweep's searched MSAs."""
+        return Af3Fasta.results_cache_dir(self.out_dir)
+
+    def cache_for_reading(self) -> Path | None:
+        """The cache to slice or perturb an existing monomer MSA out of.
+
+        The sweep's own cache once anything has landed in it, otherwise the
+        shared one. Reading from the configured shared cache alone would fail
+        for the whole pilot: ``af3`` never writes there.
+        """
+        if Af3Fasta.is_cache_dir(self.working_cache):
+            return self.working_cache
+        return self.shared_cache_dir
 
     # ------------------------------------------------------------------ entry
     async def __call__(self, action: Action, state: Any, context: ToolContext) -> ExecutionResult:
@@ -151,10 +174,11 @@ class LiveExecutor:
         up — a fragment's own 1..N numbering is meaningless outside this run.
         """
         spec = self.target.to_target_spec()
-        if self.cache_dir is None:
+        cache = self.cache_for_reading()
+        if cache is None:
             return ExecutionResult(
-                error="slicing needs a monomer cache; set paths.default_msa_cache "
-                "in the cluster config"
+                error="slicing needs a monomer cache: nothing has been searched in this "
+                "output directory yet and no shared cache is configured"
             )
         chains: list[ChainSpec] = []
         residue_maps: dict[str, list[int]] = {}
@@ -167,7 +191,7 @@ class LiveExecutor:
             result = self.tool(
                 "cache_and_slice_features",
                 {
-                    "cache_dir": str(self.cache_dir),
+                    "cache_dir": str(cache),
                     "sequence": chain.sequence,
                     "ranges": spec_text,
                     "label": f"{self.target.id}_{chain.label}",
@@ -214,7 +238,7 @@ class LiveExecutor:
                 "source": action.source,
                 "out_dir": str(self.out_dir / "orthopair" / self.target.id),
                 "append_unpaired_depth": action.append_unpaired_depth,
-                "cache_dir": str(self.cache_dir) if self.cache_dir else None,
+                "cache_dir": str(cache) if (cache := self.cache_for_reading()) else None,
             },
             self.context,
         )
@@ -239,14 +263,16 @@ class LiveExecutor:
             return ExecutionResult(
                 error=f"no chain {action.chain!r} with a sequence on this target"
             )
-        if self.cache_dir is None:
+        cache = self.cache_for_reading()
+        if cache is None:
             return ExecutionResult(
-                error="MSA perturbation needs a monomer cache; set paths.default_msa_cache"
+                error="MSA perturbation needs a monomer cache: nothing has been searched "
+                "in this output directory yet and no shared cache is configured"
             )
         built = self.tool(
             "perturb_msa_afsample3",
             {
-                "cache_dir": str(self.cache_dir),
+                "cache_dir": str(cache),
                 # The tool reads the cached monomer by key, so the key is the
                 # handle, not the sequence it was computed from.
                 "cache_key": cache_key(ChainKind.PROTEIN, chain.sequence),
@@ -376,8 +402,10 @@ class LiveExecutor:
             payload["gpu_tier"] = self.gpu_tier
         if msa_sources:
             payload["msa_sources"] = msa_sources
-        if self.cache_dir:
-            payload["msa_from"] = [str(self.cache_dir)]
+        if self.shared_cache_dir:
+            # `run_af3_job` drops this if af3 would refuse it, which is the
+            # normal state before the first search finishes.
+            payload["msa_from"] = [str(self.shared_cache_dir)]
 
         submitted = self.tool("run_af3_job", payload, self.context)
         if not submitted.ok or submitted.data is None:

@@ -9,6 +9,7 @@ milliseconds with no Slurm, no GPU and no network.
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -141,7 +142,7 @@ def executor(context, manifest, tools, out_dir, clock, **kwargs) -> LiveExecutor
         context=context,
         target=target,
         out_dir=out_dir,
-        cache_dir=out_dir / "cache",
+        shared_cache_dir=kwargs.pop("shared_cache_dir", out_dir / "cache"),
         tool=tools,
         sleep=clock.sleep,
         clock=clock,
@@ -360,6 +361,40 @@ async def test_a_prediction_that_never_appears_gives_up_with_a_reason(context, m
     assert "has not appeared in the results folder" in result.error
     # Bounded: the grace period is polls, not forever.
     assert len(clock.slept) == 3
+
+
+# ------------------------------------------------------------- cache sharing
+def test_the_sweeps_own_cache_is_preferred_once_af3_has_written_to_it(context, manifest, tmp_path):
+    # The reuse question, settled. af3 writes searched MSAs into the results
+    # folder's own _pipeline/msa_cache and looks there first, so every run
+    # sharing an output directory reuses the ones before it with no flag. The
+    # configured shared cache is a head start from elsewhere, not where this
+    # sweep's own work lands -- reading only from it would fail all sweep long,
+    # because af3 never writes there.
+    from cofold_agent.adapters.af3fasta import Af3Fasta
+
+    out = tmp_path / "runs"
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    ex = executor(context, manifest, Tools(), out, FakeClock(), shared_cache_dir=shared)
+
+    # Run 1: nothing searched yet, so the shared cache is all there is.
+    assert ex.cache_for_reading() == shared
+
+    # Run 2: af3 has populated the results folder's own cache.
+    working = Af3Fasta.results_cache_dir(out)
+    (working / ("protein_" + "0" * 20)).mkdir(parents=True)
+    assert ex.cache_for_reading() == working
+
+
+def test_with_no_shared_cache_a_cold_sweep_says_so_rather_than_guessing(
+    context, manifest, tmp_path
+):
+    ex = executor(context, manifest, Tools(), tmp_path / "runs", FakeClock(), shared_cache_dir=None)
+    assert ex.cache_for_reading() is None
+    result = asyncio.run(ex(PerturbMsa(justification="x", chain="CALM1"), None, context))
+    assert not result.ok
+    assert "nothing has been searched" in result.error
 
 
 # ----------------------------------------------------------------- slice/trim

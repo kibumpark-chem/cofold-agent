@@ -45,6 +45,10 @@ from ..types import ChainKind
 CACHE_KEY_RE = re.compile(r"^(protein|rna)_[0-9a-f]{20}$")
 """Entry-name pattern ``af3fasta`` uses to recognise an MSA cache directory."""
 
+PIPELINE_DIR = "_pipeline"
+MSA_SCAN_DEPTH = 3
+"""How deep ``af3 --msa-from FOLDER`` searches. Mirrors ``msa_reuse.SCAN_DEPTH``."""
+
 DONE_MARKER = "DONE"
 DATA_FILE = "data.json"
 INFO_FILE = "info.txt"
@@ -234,6 +238,40 @@ class Af3Fasta:
             return any(CACHE_KEY_RE.match(name) for name in os.listdir(directory))
         except OSError:
             return False
+
+    @classmethod
+    def is_msa_source(cls, directory: Path, *, depth: int = MSA_SCAN_DEPTH) -> bool:
+        """True if ``af3 --msa-from`` would accept this directory.
+
+        ``af3`` treats an unusable ``--msa-from`` as a hard error, not a no-op,
+        so a freshly created cache directory — which is simply empty until the
+        first search finishes — fails the whole submission. Asking first is the
+        difference between skipping a useless argument and losing the run.
+
+        The rule mirrors ``af3fasta.msa_reuse._scan``: a results folder (it has
+        ``_pipeline/``), a cache folder (it holds entry directories), or
+        anything containing ``*_data.json``, searched the same three levels
+        deep. Matching upstream matters more than being clever: a predicate
+        that disagreed either way would drop a usable cache or pass one that
+        still errors.
+        """
+        directory = Path(directory)
+        try:
+            names = sorted(os.listdir(directory))
+        except OSError:
+            return False
+        if PIPELINE_DIR in names and (directory / PIPELINE_DIR).is_dir():
+            return True
+        if any(CACHE_KEY_RE.match(name) for name in names):
+            return True
+        for name in names:
+            child = directory / name
+            if name.endswith("_data.json") and child.is_file():
+                return True
+            if depth > 0 and not name.startswith(".") and child.is_dir():
+                if cls.is_msa_source(child, depth=depth - 1):
+                    return True
+        return False
 
     @staticmethod
     def entry_dir(cache_dir: Path, key: str) -> Path:

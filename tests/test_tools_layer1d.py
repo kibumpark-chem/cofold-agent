@@ -440,3 +440,105 @@ def test_boltz_input_is_built_with_constraints(context, monkeypatch):
     assert "constraints:" in text and "contact:" in text
     assert "[A, 5]" in text and "[B, 9]" in text
     assert not result.data.ran, "dry run prepares input but does not sample"
+
+
+# ============================================ --msa-from on a cold sweep
+def test_is_msa_source_matches_what_af3_accepts(tmp_path: Path, cache: Path):
+    # The three forms af3fasta.msa_reuse._scan accepts, and the one state that
+    # broke the first live run: a cache directory that exists but is empty.
+    assert Af3Fasta.is_msa_source(cache), "a populated cache is a source"
+
+    fresh = tmp_path / "fresh_cache"
+    fresh.mkdir()
+    assert not Af3Fasta.is_msa_source(fresh), "an empty cache is not"
+
+    results = tmp_path / "results"
+    (results / "_pipeline").mkdir(parents=True)
+    assert Af3Fasta.is_msa_source(results), "a results folder is"
+
+    with_json = tmp_path / "outputs"
+    with_json.mkdir()
+    (with_json / "NAME_data.json").write_text("{}")
+    assert Af3Fasta.is_msa_source(with_json), "an AF3 output folder is"
+
+    assert not Af3Fasta.is_msa_source(tmp_path / "absent")
+
+
+def test_is_msa_source_searches_the_same_depth_as_af3(tmp_path: Path):
+    # The boundary was checked against af3fasta.msa_reuse._scan itself at every
+    # depth from one to six, and agrees at each. It matters in both directions:
+    # reaching further would pass a path af3 then rejects, reaching less far
+    # would drop a cache that would have worked.
+    reachable = tmp_path / "reach" / "l0" / "l1" / "l2"
+    reachable.mkdir(parents=True)
+    (reachable / "NAME_data.json").write_text("{}")
+    assert Af3Fasta.is_msa_source(tmp_path / "reach"), "three directories down is inspected"
+
+    beyond = tmp_path / "beyond" / "l0" / "l1" / "l2" / "l3"
+    beyond.mkdir(parents=True)
+    (beyond / "NAME_data.json").write_text("{}")
+    assert not Af3Fasta.is_msa_source(tmp_path / "beyond"), "four is past af3's reach"
+
+
+def _record_argv(monkeypatch) -> list[list[str]]:
+    """Capture what would have been handed to af3, and report a clean exit."""
+    import subprocess
+
+    seen: list[list[str]] = []
+
+    def fake(self, args, *, timeout_s=900, extra_env=None):
+        seen.append(list(args))
+        return subprocess.CompletedProcess(args=args, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(Af3Fasta, "run_cli", fake)
+    return seen
+
+
+def test_an_empty_cache_is_left_off_the_command_on_the_first_run(tmp_path, monkeypatch):
+    # Run 1 of a cold sweep: the shared cache has been created but nothing has
+    # been searched yet. af3 rejects an unusable --msa-from outright, so
+    # passing it would fail the one run that cannot possibly benefit from it.
+    empty = tmp_path / "msa_cache"
+    empty.mkdir()
+    workspace = Workspace(tmp_path / "work", [empty])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    local = ToolContext(workspace=workspace, run_mode=RunMode.DRY_RUN)
+    seen = _record_argv(monkeypatch)
+
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    result = run_tool(
+        "run_af3_job",
+        {
+            "target": target.model_dump(mode="json"),
+            "out_dir": "runs",
+            "msa_from": [str(empty)],
+        },
+        local,
+    )
+    assert result.ok, result.error
+    assert "--msa-from" not in seen[0]
+    assert result.data.skipped_msa_from == (str(empty.resolve()),)
+
+
+def test_the_same_cache_is_passed_once_it_holds_an_entry(tmp_path, cache, monkeypatch):
+    # Run 2: the first search has landed, so the directory is now worth
+    # offering and the flag comes back by itself.
+    workspace = Workspace(tmp_path / "work", [cache])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    local = ToolContext(workspace=workspace, run_mode=RunMode.DRY_RUN)
+    seen = _record_argv(monkeypatch)
+
+    target = TargetSpec(name="t", chains=(protein("A", QUERY),))
+    result = run_tool(
+        "run_af3_job",
+        {
+            "target": target.model_dump(mode="json"),
+            "out_dir": "runs",
+            "msa_from": [str(cache)],
+        },
+        local,
+    )
+    assert result.ok, result.error
+    assert "--msa-from" in seen[0]
+    assert str(cache.resolve()) in seen[0]
+    assert result.data.skipped_msa_from == ()

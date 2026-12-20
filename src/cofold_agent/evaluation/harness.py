@@ -208,7 +208,7 @@ def live_executor(
         seeds=manifest.seeds_for(target),
         samples=manifest.samples_for(target),
         references_dir=settings.references_dir,
-        cache_dir=config.paths.default_msa_cache if config else None,
+        shared_cache_dir=config.paths.default_msa_cache if config else None,
         poll_interval_s=(
             config.scheduler.min_poll_interval_s if config else DEFAULT_MIN_POLL_INTERVAL_S
         ),

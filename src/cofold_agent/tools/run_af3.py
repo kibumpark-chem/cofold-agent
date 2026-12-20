@@ -113,6 +113,13 @@ class RunAF3Out(BaseModel):
     reused_msa_keys: tuple[str, ...] = ()
     new_msa_keys: tuple[str, ...] = ()
     custom_msa_chains: tuple[str, ...] = ()
+    skipped_msa_from: tuple[str, ...] = ()
+    """``msa_from`` paths left off the command because ``af3`` would refuse them.
+
+    Recorded rather than dropped silently: on a cold sweep this is normally the
+    shared cache before anything has populated it, and seeing it stop appearing
+    is how you know reuse has started.
+    """
     rowalign_verified: bool = False
     exit_code: int | None = None
     stderr_tail: str = ""
@@ -314,8 +321,17 @@ def run_af3_job(payload: RunAF3In, context: ToolContext) -> RunAF3Out:
         argv += ["--gpu", payload.gpu_tier]
     if payload.force:
         argv.append("--force")
+    skipped_msa_from: list[str] = []
     for extra in payload.msa_from:
-        argv += ["--msa-from", str(context.workspace.resolve_readable(extra))]
+        resolved = context.workspace.resolve_readable(extra)
+        # af3 rejects an unusable --msa-from outright, so a cache directory
+        # that exists but holds nothing yet would fail the very first run of a
+        # cold sweep -- the one run that cannot possibly have a populated
+        # cache. Skip what af3 would refuse; it has nothing to offer anyway.
+        if Af3Fasta.is_msa_source(resolved):
+            argv += ["--msa-from", str(resolved)]
+        else:
+            skipped_msa_from.append(str(resolved))
 
     result = RunAF3Out(
         prediction_name=name,
@@ -323,6 +339,7 @@ def run_af3_job(payload: RunAF3In, context: ToolContext) -> RunAF3Out:
         chain_ids=chain_ids,
         dry_run=payload.dry_run,
         custom_msa_chains=tuple(sorted(custom)),
+        skipped_msa_from=tuple(skipped_msa_from),
         rowalign_verified=rowalign_verified,
         reused_msa_keys=tuple(sorted(set(reused))),
         new_msa_keys=tuple(sorted(set(new))),
