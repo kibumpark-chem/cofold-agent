@@ -63,12 +63,20 @@ def failed(code: ErrorCode, message: str) -> SimpleNamespace:
     return SimpleNamespace(ok=False, data=None, error=SimpleNamespace(code=code, message=message))
 
 
-def status(state: str, *, failure: str | None = None, detail: str = "") -> SimpleNamespace:
+def status(
+    state: str,
+    *,
+    failure: str | None = None,
+    detail: str = "",
+    has_metrics: bool = False,
+    name: str = PREDICTION,
+) -> SimpleNamespace:
     return SimpleNamespace(
-        name=PREDICTION,
+        name=name,
         state=state,
         detail=detail,
         failure=SimpleNamespace(value=failure) if failure else None,
+        has_metrics=has_metrics,
     )
 
 
@@ -361,6 +369,84 @@ async def test_a_prediction_that_never_appears_gives_up_with_a_reason(context, m
     assert "has not appeared in the results folder" in result.error
     # Bounded: the grace period is polls, not forever.
     assert len(clock.slept) == 3
+
+
+async def test_unknown_with_no_status_file_is_not_a_live_job(context, manifest, tmp_path):
+    # The two-hour bug. `monitor_slurm_job` answers for every name it is asked
+    # about, so a prediction that exists nowhere still comes back -- as UNKNOWN
+    # with no status file. Treating that as a real state meant polling until
+    # the wall clock expired instead of failing in minutes with a usable
+    # message, which is exactly what hid an af3 rename.
+    clock = FakeClock()
+    tools = Tools(run_af3_job=submitted(), monitor_slurm_job=monitor(status("UNKNOWN")))
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok
+    assert "has not appeared in the results folder" in result.error
+    assert len(clock.slept) == 3, "bounded by the grace period, not by the wall clock"
+    assert result.gpu_hours == 0.0, "a prediction never seen used no GPU"
+
+
+async def test_a_job_stuck_in_the_queue_is_not_billed_for_gpu_time(context, manifest, tmp_path):
+    # It sat in the queue for the whole wall clock. Queue time is not GPU time,
+    # and inventing a cost to go with a mystery is worse than reporting zero.
+    clock = FakeClock()
+    tools = Tools(run_af3_job=submitted(), monitor_slurm_job=monitor(status("QUEUED")))
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock, max_wait_s=600.0)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok
+    assert "TIMEOUT" in result.error
+    assert result.gpu_hours == 0.0
+
+
+async def test_a_job_seen_running_then_stuck_is_billed_from_when_it_started(
+    context, manifest, tmp_path
+):
+    clock = FakeClock()
+    tools = Tools(
+        run_af3_job=submitted(),
+        monitor_slurm_job=[monitor(status("QUEUED")), monitor(status("RUNNING"))],
+    )
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock, max_wait_s=600.0)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok and "TIMEOUT" in result.error
+    assert result.gpu_hours > 0.0, "it was running; that time is real"
+
+
+async def test_a_cancelled_queue_entry_is_not_billed(context, manifest, tmp_path):
+    clock = FakeClock()
+    tools = Tools(
+        run_af3_job=submitted(),
+        monitor_slurm_job=monitor(status("CANCELLED", failure="CANCELLED")),
+    )
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok
+    assert result.gpu_hours == 0.0
+
+
+async def test_a_prediction_done_between_polls_is_still_billed(context, manifest, tmp_path):
+    # Never caught RUNNING, but DONE means it reached a GPU.
+    clock = FakeClock()
+    out = tmp_path / "runs"
+    write_outputs(out)
+    tools = Tools(
+        run_af3_job=submitted(),
+        monitor_slurm_job=[
+            monitor(status("QUEUED")),
+            monitor(status("DONE", has_metrics=True)),
+        ],
+        score_complex_interface=ok(report()),
+    )
+    result = await executor(context, manifest, tools, out, clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert result.ok
+    assert result.gpu_hours > 0.0
 
 
 # ------------------------------------------------------------- cache sharing

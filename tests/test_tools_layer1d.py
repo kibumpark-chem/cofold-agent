@@ -7,7 +7,13 @@ from pathlib import Path
 
 import pytest
 
-from cofold_agent.adapters.af3fasta import Af3Fasta, CachedChain, cache_key
+from cofold_agent.adapters.af3fasta import (
+    MAX_PREDICTION_NAME,
+    Af3Fasta,
+    CachedChain,
+    af3_safe_name,
+    cache_key,
+)
 from cofold_agent.errors import ErrorCode
 from cofold_agent.msa.a3m import A3mMsa, A3mRow, parse_a3m
 from cofold_agent.paths import Workspace
@@ -158,8 +164,11 @@ def protein(label: str, sequence: str) -> ChainSpec:
 
 
 def test_prediction_names_follow_the_agreed_pattern():
+    # The separator is `-`, not `__`: af3 collapses runs of underscores when it
+    # sanitises a name, so `__` fields silently became `_` on disk and the
+    # prediction could not be found again. `-` survives untouched.
     name = build_prediction_name("Rli1 Ctr86", "orthopair", {"a": 1})
-    target, intervention, digest = name.split("__")
+    target, intervention, digest = name.split("-")
     assert target == "Rli1_Ctr86", "made filesystem-safe"
     assert intervention == "orthopair"
     assert len(digest) == 8
@@ -542,3 +551,58 @@ def test_the_same_cache_is_passed_once_it_holds_an_entry(tmp_path, cache, monkey
     assert "--msa-from" in seen[0]
     assert str(cache.resolve()) in seen[0]
     assert result.data.skipped_msa_from == ()
+
+
+# ================================================ the name af3 actually uses
+def test_af3_safe_name_mirrors_the_upstream_rule():
+    # Checked case by case against af3fasta.common.sanitise_name: runs of
+    # underscores collapse, unsafe characters become underscores, leading and
+    # trailing punctuation goes, and the result is capped at 80.
+    assert af3_safe_name("calmodulin_mlck_peptide__default__42473e87") == (
+        "calmodulin_mlck_peptide_default_42473e87"
+    )
+    assert af3_safe_name("a  b") == "a_b"
+    assert af3_safe_name("__x__") == "x"
+    assert af3_safe_name("w/e:9") == "w_e_9"
+    assert af3_safe_name("") == "prediction"
+    assert af3_safe_name("...---___") == "prediction"
+    assert af3_safe_name("x" * 120) == "x" * 80
+    assert af3_safe_name("rli1_dom34-trim_tails-abc") == "rli1_dom34-trim_tails-abc"
+
+
+def test_a_built_prediction_name_is_what_af3_will_call_it():
+    # The smoke-test bug, pinned. We submitted
+    # `calmodulin_mlck_peptide__default__42473e87`; af3 collapsed it to single
+    # underscores and wrote every status file, metrics file and output
+    # directory under that name, while the executor polled for the name it had
+    # asked for until the wall clock ran out. A name af3 rewrites is a
+    # prediction that can never be found again.
+    name = build_prediction_name("calmodulin_mlck_peptide", "default", {"seeds": 3})
+    assert af3_safe_name(name) == name, "af3 would rename this prediction"
+    assert "__" not in name
+    assert name.count("-") >= 2, "the three fields stay separable"
+
+
+@pytest.mark.parametrize(
+    ("target", "intervention"),
+    [
+        ("calmodulin_mlck_peptide", "default"),
+        ("x" * 120, "perturb_msa" * 10),
+        ("weird/name:here", "trim tails"),
+        ("__leading", "trailing__"),
+        ("a.b.c", "d-e-f"),
+    ],
+)
+def test_every_built_name_survives_af3_untouched(target, intervention):
+    name = build_prediction_name(target, intervention, {"x": 1})
+    assert af3_safe_name(name) == name
+    assert len(name) <= MAX_PREDICTION_NAME
+
+
+def test_two_interventions_on_one_target_stay_distinguishable():
+    payload = {"seeds": 3}
+    default = build_prediction_name("hba_male", "default", payload)
+    trimmed = build_prediction_name("hba_male", "trim_tails", payload)
+    assert default != trimmed
+    assert default.startswith("hba_male-default-")
+    assert trimmed.startswith("hba_male-trim_tails-")

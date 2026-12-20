@@ -31,14 +31,26 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from ..adapters.af3fasta import MSA_FIELDS, Af3Fasta, cache_key
+from ..adapters.af3fasta import MSA_FIELDS, Af3Fasta, af3_safe_name, cache_key
 from ..errors import InvalidInputError, NotImplementedInVersionError
 from ..msa.a3m import parse_a3m
 from ..msa.rowalign import verify_row_alignment
 from ..types import ChainKind, ChainSpec, TargetSpec, canonical_hash
 from . import ToolContext, register
 
-NAME_PATTERN = "{target}__{intervention}__{hash8}"
+NAME_PATTERN = "{target}-{intervention}-{hash8}"
+"""Separator is ``-``, not ``__``.
+
+``af3`` collapses runs of underscores when it sanitises a prediction name, so
+``target__intervention__hash`` became ``target_intervention_hash`` on disk --
+the name every status file, metrics file and output directory used, while we
+polled for the one we asked for and waited out the wall clock. ``-`` survives
+sanitisation, so the three fields stay separable and the name we record is the
+name af3 uses.
+"""
+
+MAX_FIELD = 34
+"""Per-field cap, chosen so the assembled name never reaches af3's 80."""
 
 
 class MsaSource(BaseModel):
@@ -137,21 +149,33 @@ def chain_id_for(index: int) -> str:
 
 
 def build_prediction_name(target: str, intervention: str, payload: object) -> str:
-    """``{target}__{intervention}__{hash8}``, stable for identical inputs."""
-    safe_target = _sanitise(target)
-    safe_intervention = _sanitise(intervention)
-    return NAME_PATTERN.format(
-        target=safe_target,
-        intervention=safe_intervention,
+    """``{target}-{intervention}-{hash8}``, stable for identical inputs.
+
+    The result is a fixed point of :func:`af3_safe_name`, so the name recorded
+    here is the name ``af3`` writes on disk. That equality is the whole point:
+    a prediction is tracked by name, and a name af3 quietly rewrites is a
+    prediction that can never be found again.
+    """
+    name = NAME_PATTERN.format(
+        target=_sanitise(target),
+        intervention=_sanitise(intervention),
         hash8=canonical_hash(payload, length=8),
     )
+    safe = af3_safe_name(name)
+    if safe != name:  # pragma: no cover - the field caps make this unreachable
+        raise InvalidInputError(
+            f"built a prediction name af3 would rename: {name!r} -> {safe!r}",
+            built=name,
+            af3_would_use=safe,
+        )
+    return safe
 
 
 def _sanitise(text: str) -> str:
     cleaned = "".join(c if (c.isalnum() or c in "-.") else "_" for c in text.strip())
     while "__" in cleaned:
         cleaned = cleaned.replace("__", "_")
-    return cleaned.strip("_.-")[:40] or "x"
+    return cleaned.strip("_.-")[:MAX_FIELD] or "x"
 
 
 def _chain_body(chain: ChainSpec, ids: list[str]) -> dict:

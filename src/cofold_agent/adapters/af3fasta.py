@@ -46,6 +46,8 @@ CACHE_KEY_RE = re.compile(r"^(protein|rna)_[0-9a-f]{20}$")
 """Entry-name pattern ``af3fasta`` uses to recognise an MSA cache directory."""
 
 PIPELINE_DIR = "_pipeline"
+MAX_PREDICTION_NAME = 80
+"""``af3fasta.common.sanitise_name`` truncates to this many characters."""
 MSA_SCAN_DEPTH = 3
 """How deep ``af3 --msa-from FOLDER`` searches. Mirrors ``msa_reuse.SCAN_DEPTH``."""
 
@@ -60,6 +62,25 @@ MSA_FIELDS = ("unpairedMsa", "pairedMsa", "templates")
 Any protein chain we hand to ``af3`` must set all three, or assemble looks the
 chain up in the cache and exits if it is not there.
 """
+
+
+def af3_safe_name(text: str) -> str:
+    """Exactly what ``af3`` will call a prediction, given this name.
+
+    A faithful mirror of ``af3fasta.common.sanitise_name``. It exists because
+    ``af3`` renames silently: it collapses runs of underscores, so a name built
+    as ``target__intervention__hash`` lands on disk as
+    ``target_intervention_hash`` and every status file, metrics file and output
+    directory uses the shortened form. Polling for the name we asked for then
+    waits forever for something that will never appear.
+
+    Anything handed to ``af3`` should be a fixed point of this function, so the
+    name we record is the name on disk.
+    """
+    text = re.sub(r"\s+", "_", text.strip())
+    text = re.sub(r"[^A-Za-z0-9_.-]", "_", text)
+    text = re.sub(r"_+", "_", text).strip("_.-")
+    return text[:MAX_PREDICTION_NAME] or "prediction"
 
 
 def cache_key(kind: ChainKind | str, sequence: str) -> str:

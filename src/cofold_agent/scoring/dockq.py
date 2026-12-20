@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -139,37 +140,51 @@ def _run_cli(
     chain_map: dict[str, str] | None,
     timeout_s: int,
 ) -> DockQResult:
-    argv = [command, str(model), str(reference), "--json", "-"]
-    if chain_map:
-        argv += ["--mapping", "".join(chain_map.keys()) + ":" + "".join(chain_map.values())]
-    try:
-        completed = subprocess.run(
-            argv, capture_output=True, text=True, timeout=timeout_s, check=False
-        )
-    except OSError as exc:
-        return DockQResult(available=False, reason=f"could not run DockQ: {exc}")
-    except subprocess.TimeoutExpired:
-        raise ExternalToolError(f"DockQ did not finish within {timeout_s}s", argv=argv) from None
-    if completed.returncode != 0:
-        return DockQResult(
-            available=False,
-            reason=f"DockQ exited {completed.returncode}: {completed.stderr.strip()[:300]}",
-            implementation="DockQ (command line)",
-        )
-    try:
-        document = json.loads(completed.stdout)
-    except ValueError:
-        return DockQResult(
-            available=False,
-            reason="DockQ produced output this adapter could not parse as JSON",
-            implementation="DockQ (command line)",
-        )
+    # `--json` names a file to write, and DockQ keeps its human banner on
+    # stdout regardless. Passing "-" does not mean stdout here: it creates a
+    # file called "-" in the working directory and leaves stdout unparseable,
+    # which is how DockQ came back silently unavailable against a reference
+    # that scores perfectly well.
+    with tempfile.TemporaryDirectory(prefix="cofold-dockq-") as scratch:
+        report = Path(scratch) / "dockq.json"
+        argv = [command, str(model), str(reference), "--json", str(report)]
+        if chain_map:
+            argv += ["--mapping", "".join(chain_map.keys()) + ":" + "".join(chain_map.values())]
+        try:
+            completed = subprocess.run(
+                argv, capture_output=True, text=True, timeout=timeout_s, check=False
+            )
+        except OSError as exc:
+            return DockQResult(available=False, reason=f"could not run DockQ: {exc}")
+        except subprocess.TimeoutExpired:
+            raise ExternalToolError(
+                f"DockQ did not finish within {timeout_s}s", argv=argv
+            ) from None
+        if completed.returncode != 0:
+            return DockQResult(
+                available=False,
+                reason=f"DockQ exited {completed.returncode}: {completed.stderr.strip()[:300]}",
+                implementation="DockQ (command line)",
+            )
+        try:
+            document = json.loads(report.read_text())
+        except (OSError, ValueError):
+            return DockQResult(
+                available=False,
+                reason=(
+                    "DockQ exited cleanly but wrote no readable JSON report; "
+                    f"stdout tail: {completed.stdout.strip()[-200:]}"
+                ),
+                implementation="DockQ (command line)",
+            )
     best = document.get("best_result") or document
     if isinstance(best, dict) and len(best) == 1:
         best = next(iter(best.values()))
     return DockQResult(
         available=True,
-        dockq=_number(document.get("GlobalDockQ") or best.get("DockQ")),
+        dockq=_number(
+            document.get("GlobalDockQ") or document.get("best_dockq") or best.get("DockQ")
+        ),
         irmsd=_number(best.get("iRMSD")),
         lrmsd=_number(best.get("LRMSD")),
         fnat=_number(best.get("fnat")),

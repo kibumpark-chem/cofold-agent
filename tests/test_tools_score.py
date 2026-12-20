@@ -358,3 +358,69 @@ def test_n_hbonds_is_explained_exactly_once(tmp_path, context, compute_physics: 
     assert len(reasons) == 1, f"n_hbonds explained {len(reasons)} times: {reasons}"
     assert "hydrogens" in reasons[0]
     assert pair.n_hbonds is None
+
+
+def test_dockq_cli_is_given_a_real_file_to_write_its_report_to(tmp_path, monkeypatch):
+    # The bug this pins: `--json -` does not mean stdout. DockQ writes the
+    # report to a file of that name and keeps its banner on stdout, so parsing
+    # stdout failed and DockQ came back "unavailable" against a reference it
+    # scores perfectly well -- a silent None where a real number belonged.
+    import json
+    import subprocess
+
+    from cofold_agent.scoring import dockq as dockq_module
+
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(list(argv))
+        target = Path(argv[argv.index("--json") + 1])
+        target.write_text(
+            json.dumps(
+                {
+                    "best_dockq": 0.668,
+                    "best_result": {
+                        "AE": {"DockQ": 0.668, "iRMSD": 2.3, "LRMSD": 1.88, "fnat": 0.75}
+                    },
+                }
+            )
+        )
+        return subprocess.CompletedProcess(argv, 0, stdout="*** DockQ banner ***\n", stderr="")
+
+    monkeypatch.setattr(dockq_module.shutil, "which", lambda name: "/usr/bin/DockQ")
+    monkeypatch.setattr(dockq_module, "dockq_available", lambda: (True, "DockQ (command line)"))
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    model, reference = tmp_path / "m.cif", tmp_path / "r.cif"
+    model.write_text("data_m\n")
+    reference.write_text("data_r\n")
+    result = dockq_module.compute_dockq(model, reference, chain_map={"A": "A", "B": "E"})
+
+    assert result.available, result.reason
+    assert result.dockq == pytest.approx(0.668)
+    assert result.irmsd == pytest.approx(2.3)
+    argv = seen[0]
+    written = argv[argv.index("--json") + 1]
+    assert written != "-", "'-' is a filename to DockQ, not stdout"
+    assert argv[argv.index("--mapping") + 1] == "AB:AE"
+
+
+def test_dockq_says_why_when_it_writes_no_report(tmp_path, monkeypatch):
+    import subprocess
+
+    from cofold_agent.scoring import dockq as dockq_module
+
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout="banner only", stderr="")
+
+    monkeypatch.setattr(dockq_module, "dockq_available", lambda: (True, "DockQ (command line)"))
+    monkeypatch.setattr(dockq_module.shutil, "which", lambda name: "/usr/bin/DockQ")
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    model, reference = tmp_path / "m.cif", tmp_path / "r.cif"
+    model.write_text("data_m\n")
+    reference.write_text("data_r\n")
+    result = dockq_module.compute_dockq(model, reference)
+    assert not result.available
+    assert "no readable JSON report" in result.reason
+    assert "banner only" in result.reason, "the reason carries what it did print"

@@ -58,6 +58,8 @@ from ..types import ChainKind, ChainSpec, TargetSpec
 from .manifest import ManifestTarget
 
 TERMINAL_STATES = {"DONE", "FAILED", "STOPPED", "CANCELLED"}
+RAN_STATES = {"DONE", "FAILED"}
+"""Terminal states that imply the job reached a GPU, so its time is billable."""
 DEFAULT_MAX_WAIT_S = 6 * 3600.0
 
 
@@ -467,9 +469,11 @@ class LiveExecutor:
         the budget. Polling only bounds the start: the job began somewhere in
         that interval, and taking the earlier end over-counts by at most one
         poll interval. That is the right direction for a cap — under-counting
-        would let a run quietly outspend its budget. A
-        prediction that starts and finishes between two polls reports the
-        interval it was unobserved for, which is the tightest honest bound.
+        would let a run quietly outspend its budget.
+
+        Nothing is billed for a prediction that was never observed running and
+        never finished. A job we could not find did not use a GPU, and charging
+        the budget for it would be inventing a cost to go with the mystery.
         """
         started_running: float | None = None
         last_seen = self.clock()
@@ -497,9 +501,11 @@ class LiveExecutor:
                     else f"{name} has not appeared in the results folder yet"
                 )
                 if invisible > self.startup_grace_polls or now >= deadline:
+                    # Never observed, so nothing to bill.
                     return WaitOutcome(
                         state="UNKNOWN",
                         detail=f"{why} (after {invisible} polls)",
+                        gpu_hours=0.0,
                     )
                 last_seen = now
                 await self.sleep(self.poll_interval_s)
@@ -510,22 +516,31 @@ class LiveExecutor:
             if status.state == "RUNNING" and started_running is None:
                 started_running = last_seen
             if status.state in TERMINAL_STATES:
-                began = started_running if started_running is not None else last_seen
-                elapsed = max(0.0, now - began) if status.state == "DONE" else max(0.0, now - began)
                 return WaitOutcome(
                     state=status.state,
                     detail=status.detail,
                     failure=status.failure.value if status.failure else None,
-                    gpu_hours=elapsed / 3600.0,
+                    # DONE or FAILED means it reached the GPU even if no poll
+                    # caught it RUNNING. A job cancelled out of the queue did
+                    # not, and is not billed.
+                    gpu_hours=self._billable(
+                        started_running,
+                        last_seen,
+                        now,
+                        ran=started_running is not None or status.state in RAN_STATES,
+                    ),
                 )
 
             if now >= deadline:
-                began = started_running if started_running is not None else last_seen
                 return WaitOutcome(
                     state="STOPPED",
                     detail=f"still {status.state} after {self.max_wait_s / 3600:.1f} h",
                     failure="TIMEOUT",
-                    gpu_hours=max(0.0, now - began) / 3600.0,
+                    # A job that sat in the queue for the whole wall clock
+                    # burned no GPU; only one we saw running did.
+                    gpu_hours=self._billable(
+                        started_running, last_seen, now, ran=started_running is not None
+                    ),
                 )
 
             last_seen = now
@@ -533,8 +548,30 @@ class LiveExecutor:
 
     @staticmethod
     def _seen(monitor, name: str):
-        """The status for ``name``, or ``None`` if the pipeline has not written it."""
-        return next((p for p in monitor.predictions if p.name == name), None)
+        """The status for ``name``, or ``None`` if the pipeline has not written it.
+
+        ``monitor_slurm_job`` answers for every name it is *asked* about, so a
+        name that exists nowhere on disk still comes back -- as ``UNKNOWN``
+        with no status file. Treating that as a real state is what let a
+        mistyped prediction poll for two hours instead of failing in two
+        minutes, so it counts as not-yet-visible here.
+        """
+        status = next((p for p in monitor.predictions if p.name == name), None)
+        if status is None:
+            return None
+        if status.state == "UNKNOWN" and not getattr(status, "has_metrics", False):
+            return None
+        return status
+
+    @staticmethod
+    def _billable(
+        started_running: float | None, last_seen: float, now: float, *, ran: bool
+    ) -> float:
+        """GPU-hours to charge the budget for a finished wait."""
+        if not ran:
+            return 0.0
+        began = started_running if started_running is not None else last_seen
+        return max(0.0, now - began) / 3600.0
 
     def _next_poll_in(self, monitor) -> float:
         """How long to wait before looking again.
