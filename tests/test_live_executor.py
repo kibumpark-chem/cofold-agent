@@ -167,6 +167,7 @@ def submitted(
     was_submitted: bool = True,
     exit_code: int = 0,
     stderr_tail: str = "",
+    stdout_tail: str = "",
 ) -> SimpleNamespace:
     """A run_af3_job answer, shaped like the real RunAF3Out."""
     return ok(
@@ -176,6 +177,7 @@ def submitted(
             submitted=was_submitted,
             exit_code=exit_code,
             stderr_tail=stderr_tail,
+            stdout_tail=stdout_tail,
         )
     )
 
@@ -334,6 +336,32 @@ async def test_a_job_the_pipeline_refused_is_not_polled_for(context, manifest, t
     assert "no such GPU tier" in result.error
     assert "monitor_slurm_job" not in tools.names()
     assert clock.slept == []
+
+
+async def test_a_refusal_printed_to_stdout_is_reported(context, manifest, tmp_path):
+    # The pilot's lost targets. af3 puts "Cannot place these predictions" and
+    # the QOS advice on stdout and writes nothing to stderr, so reporting only
+    # stderr reduced a clear explanation to "af3 exited 1" -- and three
+    # targets looked like an unexplained crash for a day.
+    clock = FakeClock()
+    tools = Tools(
+        run_af3_job=submitted(
+            was_submitted=False,
+            exit_code=1,
+            stdout_tail=(
+                "Cannot place these predictions:\n"
+                "  rli1_ctr86-default-ef610c59: no free slot in tier mig\n"
+                "Wait for your running jobs to finish, or submit fewer predictions at once."
+            ),
+        )
+    )
+    result = await executor(context, manifest, tools, tmp_path / "runs", clock)(
+        RunDefault(justification="x"), None, context
+    )
+    assert not result.ok
+    assert "Cannot place these predictions" in result.error
+    assert "Wait for your running jobs to finish" in result.error
+    assert "monitor_slurm_job" not in tools.names()
 
 
 async def test_a_prediction_not_yet_on_disk_is_waited_for_not_failed(context, manifest, tmp_path):

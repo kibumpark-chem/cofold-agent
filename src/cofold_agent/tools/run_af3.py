@@ -135,6 +135,13 @@ class RunAF3Out(BaseModel):
     rowalign_verified: bool = False
     exit_code: int | None = None
     stderr_tail: str = ""
+    stdout_tail: str = ""
+    """Why a refused submission was refused.
+
+    ``af3`` prints the reasons a caller most needs -- a tier with no free slot,
+    a QOS limit, "Wait for your running jobs to finish" -- to stdout, not
+    stderr. Reporting only stderr turned those into a bare "af3 exited 1".
+    """
 
 
 def chain_id_for(index: int) -> str:
@@ -382,6 +389,7 @@ def run_af3_job(payload: RunAF3In, context: ToolContext) -> RunAF3Out:
             "plan": plan,
             "exit_code": completed.returncode,
             "stderr_tail": completed.stderr.strip()[-2000:],
+            "stdout_tail": completed.stdout.strip()[-2000:],
             "submitted": (not payload.dry_run) and completed.returncode == 0,
             **_parse_job_ids(completed.stdout),
         }

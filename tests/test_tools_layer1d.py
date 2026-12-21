@@ -606,3 +606,60 @@ def test_two_interventions_on_one_target_stay_distinguishable():
     assert default != trimmed
     assert default.startswith("hba_male-default-")
     assert trimmed.startswith("hba_male-trim_tails-")
+
+
+# ================================ OrthoPairMSA: what the probe has to catch
+def test_the_dependency_probe_checks_python_packages_not_just_programs(tmp_path, monkeypatch):
+    # The first live ortholog curation got past this probe and then died inside
+    # the subprocess on `from ete3 import NCBITaxa`, surfacing a traceback
+    # where a typed MissingDependency belonged. Programs on PATH were never the
+    # whole story.
+    from cofold_agent.tools import orthopair_msa
+
+    repo = tmp_path / "OrthoPairMSA"
+    (repo / "src" / "phylomsa").mkdir(parents=True)
+    monkeypatch.setattr(orthopair_msa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(orthopair_msa, "REQUIRED_MODULES", ("ete3", "definitely_not_installed"))
+
+    missing = orthopair_msa.check_dependencies(repo)
+    assert "python package definitely_not_installed" in missing
+    assert not any("mafft" in m for m in missing), "the programs were all present"
+
+
+def test_the_probe_runs_the_import_check_in_the_configured_interpreter(tmp_path, monkeypatch):
+    # With a separate environment for OrthoPairMSA, checking this process's own
+    # imports would answer the wrong question in both directions.
+    import subprocess
+    import sys
+
+    from cofold_agent.tools import orthopair_msa
+
+    repo = tmp_path / "OrthoPairMSA"
+    (repo / "src" / "phylomsa").mkdir(parents=True)
+    monkeypatch.setattr(orthopair_msa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    seen = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="ete3 pandas\n", stderr="")
+
+    monkeypatch.setattr(orthopair_msa.subprocess, "run", fake_run)
+    other = tmp_path / "envs" / "cofold-msa" / "bin" / "python"
+    missing = orthopair_msa.check_dependencies(repo, interpreter=other)
+
+    assert seen and seen[0][0] == str(other), "the probe asked the wrong interpreter"
+    assert "python package ete3" in missing
+    assert "python package pandas" in missing
+    assert str(other) != sys.executable
+
+
+def test_an_unrunnable_interpreter_is_reported_rather_than_assumed_fine(tmp_path, monkeypatch):
+    from cofold_agent.tools import orthopair_msa
+
+    repo = tmp_path / "OrthoPairMSA"
+    (repo / "src" / "phylomsa").mkdir(parents=True)
+    monkeypatch.setattr(orthopair_msa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    missing = orthopair_msa.check_dependencies(
+        repo, interpreter=tmp_path / "no" / "such" / "python"
+    )
+    assert any("cannot run" in m for m in missing)

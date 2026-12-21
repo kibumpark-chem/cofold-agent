@@ -419,7 +419,20 @@ class LiveExecutor:
         # tool ran, the pipeline refused. Without this check the executor would
         # poll for hours for a job that was never queued.
         if not job.submitted:
-            detail = (job.stderr_tail or "").strip() or f"af3 exited {job.exit_code}"
+            # Both streams: af3 puts "Cannot place these predictions" and the
+            # QOS advice on stdout, and only genuine crashes on stderr. Taking
+            # stderr alone reported the one case with nothing to say.
+            detail = (
+                " | ".join(
+                    part
+                    for part in (
+                        (job.stderr_tail or "").strip(),
+                        (job.stdout_tail or "").strip()[-600:],
+                    )
+                    if part
+                )
+                or f"af3 exited {job.exit_code}"
+            )
             return ExecutionResult(
                 prediction_name=job.prediction_name,
                 cropped_chains=cropped_chains,

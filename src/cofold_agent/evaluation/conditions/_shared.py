@@ -44,6 +44,9 @@ def judge(request: ConditionRequest, outcome: ExecutionResult, index: int) -> At
         ilis=pair.ilis if pair else None,
         clia=pair.clia if pair else None,
         buried_area_A2=pair.buried_area_A2 if pair else None,
+        n_clashes=pair.n_clashes if pair else None,
+        contact_persistence=pair.contact_persistence if pair else None,
+        n_persistent_contacts=pair.n_persistent_contacts if pair else None,
         dockq=pair.dockq if pair else None,
         irmsd=pair.irmsd if pair else None,
     )

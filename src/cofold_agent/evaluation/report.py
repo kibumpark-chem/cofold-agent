@@ -49,6 +49,9 @@ CSV_COLUMNS = (
     "ilis",
     "clia",
     "buried_area_A2",
+    "n_clashes",
+    "contact_persistence",
+    "n_core_contacts",
     "dockq",
     "dockq_unavailable",
     "llm_tokens",
@@ -71,6 +74,10 @@ def stamp_for(result: HarnessResult) -> str:
 
 def _fmt(value: float | None, places: int = 3) -> str:
     return UNAVAILABLE if value is None else f"{value:.{places}f}"
+
+
+def _int(value: int | None) -> str:
+    return UNAVAILABLE if value is None else str(value)
 
 
 def _pct(value: float | None) -> str:
@@ -171,6 +178,9 @@ def to_csv(result: HarnessResult) -> str:
                 _fmt(pair.ilis if pair else None),
                 pair.clia if pair and pair.clia is not None else UNAVAILABLE,
                 _fmt(pair.buried_area_A2 if pair else None, 1),
+                _int(pair.n_clashes if pair else None),
+                _fmt(pair.contact_persistence if pair else None),
+                _int(pair.n_persistent_contacts if pair else None),
                 _fmt(pair.dockq if pair else None),
                 accuracy_missing,
                 record.reliability.llm_tokens,
@@ -227,6 +237,35 @@ def to_markdown(result: HarnessResult) -> str:
             f" {_fmt(accuracy.mean_dockq)} | {len(accuracy.dockq)}/{len(records)} |"
             f" {_pct(reliability.goodhart_rejection_rate)} |"
         )
+
+    # Per-run interface detail. The summary tables answer "did it accept"; this
+    # one is what you read when the answer is surprising, and it is where the
+    # metrics that are not in any aggregate -- clashes, cross-model agreement --
+    # are visible at all.
+    scored_runs = [record for record in result.records if record.best_pair is not None]
+    if scored_runs:
+        lines += [
+            "",
+            "## Interfaces, per run",
+            "",
+            "`persist` is the mean fraction of models each inter-chain residue pair"
+            " recurs in, and `core` the pairs present in every model. A large"
+            " interface with `core` at zero is a different thing from a small"
+            " reproducible one, and neither BSA nor ipTM distinguishes them.",
+            "",
+            "| Condition | Target | ipTM | ipSAE2 | iLIS | cLIA | BSA (Å²) |"
+            " clashes | persist | core | DockQ |",
+            "|---|---|---|---|---|---|---|---|---|---|---|",
+        ]
+        for record in scored_runs:
+            pair = record.best_pair
+            lines.append(
+                f"| `{record.condition}` | {record.target} | {_fmt(pair.iptm)} |"
+                f" {_fmt(pair.ipsae)} | {_fmt(pair.ilis)} |"
+                f" {_int(pair.clia)} | {_fmt(pair.buried_area_A2, 1)} |"
+                f" {_int(pair.n_clashes)} | {_fmt(pair.contact_persistence)} |"
+                f" {_int(pair.n_persistent_contacts)} | {_fmt(pair.dockq)} |"
+            )
 
     lines += [
         "",

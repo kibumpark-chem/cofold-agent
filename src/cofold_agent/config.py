@@ -171,6 +171,15 @@ class ClusterPaths(BaseModel):
     af3_repo: Path | None = None
     af3_config: Path | None = None
     orthopair_repo: Path | None = None
+    orthopair_python: Path | None = None
+    """Interpreter for OrthoPairMSA's scripts. ``None`` uses this process's own.
+
+    Needed only where the packages its scripts import will not install
+    alongside cofold-agent. ``ete3`` is the usual reason: it imports ``six``
+    without declaring it, and on some Python versions it reaches for stdlib
+    modules that have been removed. Pointing this at a conda environment keeps
+    that problem out of the main one.
+    """
     workspace: Path | None = None
     default_msa_cache: Path | None = None
 

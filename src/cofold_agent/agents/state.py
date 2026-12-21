@@ -62,6 +62,9 @@ class Attempt(BaseModel):
     ilis: float | None = None
     clia: int | None = None
     buried_area_A2: float | None = None
+    n_clashes: int | None = None
+    contact_persistence: float | None = None
+    n_persistent_contacts: int | None = None
     dockq: float | None = None
     irmsd: float | None = None
     error: str = ""

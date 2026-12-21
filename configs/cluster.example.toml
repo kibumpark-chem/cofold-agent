@@ -20,6 +20,12 @@ af3_config = "/path/to/alphafold3-from-fasta/config/your_site.ini"
 # Checkout of OrthoPairMSA (read-only).
 orthopair_repo = "/path/to/OrthoPairMSA"
 
+# Optional: the interpreter OrthoPairMSA's own scripts run under. Leave it out
+# to use the one running cofold-agent, which works when `cofold-agent[orthopair]`
+# is installed. Point it at a conda environment only if those packages will not
+# install alongside cofold-agent -- ete3 is the usual reason.
+# orthopair_python = "/path/to/envs/cofold-msa/bin/python"
+
 # Where cofold-agent writes everything: AF3 inputs it builds, a3m variants, trajectories,
 # reports. Every path a tool is handed is validated to stay inside this directory.
 # Prefer durable storage; purge-on-a-timer scratch will lose results.

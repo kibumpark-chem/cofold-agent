@@ -26,6 +26,17 @@ gemini = ["google-genai>=0.3"]
 openai = ["openai>=1.40"]
 mcp = ["mcp>=1.2"]
 eval = ["requests>=2.31", "biotite>=0.40"]
+# What OrthoPairMSA's own scripts import. `six` is not declared by ete3 but
+# ete3 imports it, so an install without it fails at `from ete3 import
+# NCBITaxa` -- which is exactly how the first live ortholog curation died.
+orthopair = [
+    "ete3>=3.1",
+    "six>=1.16",
+    "biopython>=1.80",
+    "pandas>=1.5",
+    "requests>=2.31",
+    "pyyaml>=6.0",
+]
 dev = ["pytest>=8.0", "pytest-asyncio>=0.24", "pytest-cov>=5.0", "ruff>=0.6"]
 
 [project.scripts]

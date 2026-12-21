@@ -20,8 +20,11 @@ output directory inside our workspace.
 
 from __future__ import annotations
 
+import importlib
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Literal
 
@@ -35,6 +38,17 @@ from ..types import ChainKind
 from . import ToolContext, register
 
 REQUIRED_PROGRAMS = ("mafft", "cd-hit", "perl")
+REQUIRED_MODULES = ("ete3", "Bio", "pandas", "requests", "yaml", "numpy")
+"""What OrthoPairMSA's own scripts import, checked in the interpreter that runs them.
+
+The programs on PATH were never the whole story: the first live curation got
+past this probe and then died inside the subprocess on
+``from ete3 import NCBITaxa``, surfacing a Python traceback where a typed
+``MissingDependency`` belonged. ``ete3`` additionally imports ``six`` without
+declaring it, so importing ``ete3`` here -- rather than checking that it is
+installed -- is what makes the probe honest.
+"""
+
 PHYLOMSA_SRC = Path("src") / "phylomsa"
 
 
@@ -107,16 +121,55 @@ class OrthoPairOut(BaseModel):
     warnings: tuple[str, ...] = ()
 
 
-def check_dependencies(repo: Path | None) -> list[str]:
-    """Programs and inputs OrthoPairMSA needs that are not present."""
-    import shutil
+def check_dependencies(repo: Path | None, *, interpreter: Path | None = None) -> list[str]:
+    """Programs, packages and inputs OrthoPairMSA needs that are not present.
 
+    The package check runs in ``interpreter`` -- the same one that will run the
+    scripts -- rather than in this process, because the two can differ when a
+    separate environment is configured for them.
+    """
     missing = [name for name in REQUIRED_PROGRAMS if shutil.which(name) is None]
+    missing += [f"python package {name}" for name in _missing_modules(interpreter)]
     if repo is None:
         missing.append("orthopair_repo (not set in the cluster config)")
     elif not (repo / PHYLOMSA_SRC).is_dir():
         missing.append(f"{repo}/{PHYLOMSA_SRC} (not an OrthoPairMSA checkout)")
     return missing
+
+
+def _missing_modules(interpreter: Path | None) -> list[str]:
+    """Which of :data:`REQUIRED_MODULES` the target interpreter cannot import."""
+    if interpreter is None or Path(interpreter) == Path(sys.executable):
+        missing = []
+        for name in REQUIRED_MODULES:
+            try:
+                importlib.import_module(name)
+            except Exception:  # noqa: BLE001 - an import that errors is as absent as one that is gone
+                missing.append(name)
+        return missing
+
+    probe = (
+        "import importlib,sys\n"
+        f"names = {list(REQUIRED_MODULES)!r}\n"
+        "bad = []\n"
+        "for n in names:\n"
+        "    try: importlib.import_module(n)\n"
+        "    except Exception: bad.append(n)\n"
+        "print(' '.join(bad))\n"
+    )
+    try:
+        done = subprocess.run(
+            [str(interpreter), "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return [f"(cannot run {interpreter})"]
+    if done.returncode != 0:
+        return [f"(cannot run {interpreter})"]
+    return done.stdout.split()
 
 
 def _run(argv: list[str], cwd: Path, timeout_s: int, env: dict[str, str]):
@@ -147,7 +200,8 @@ def _run(argv: list[str], cwd: Path, timeout_s: int, env: dict[str, str]):
 )
 def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOut:
     repo = context.config.paths.orthopair_repo
-    missing = check_dependencies(repo)
+    interpreter = context.config.paths.orthopair_python if context.config else None
+    missing = check_dependencies(repo, interpreter=interpreter)
     if missing:
         raise MissingDependencyError(
             "OrthoPairMSA cannot run here: missing " + ", ".join(missing),
@@ -176,7 +230,7 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
             warnings.append(f"{chain.name}: used the supplied ortholog FASTA; no database fetch")
             continue
         argv = [
-            sys.executable,
+            str(interpreter or sys.executable),
             "get_data.py",
             "--uniprot_id",
             chain.uniprot_id or chain.name,
@@ -203,7 +257,7 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
     }
     completed = _run(
         [
-            sys.executable,
+            str(interpreter or sys.executable),
             "create_filtered_fasta.py",
             "--protein1_id",
             labels[0],
