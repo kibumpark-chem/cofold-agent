@@ -107,6 +107,18 @@ class PairScores(BaseModel):
     n_clashes: int | None = None
     n_polar_contacts: int | None = None
     n_disulfides: int | None = None
+    contact_persistence: float | None = None
+    """Mean fraction of models in which each inter-chain residue pair recurs.
+
+    AlphaORACLE's ``avg_n_models``. Distinct from the multi-seed Jaccard gate,
+    which compares interface residue *sets*: two models can use the same
+    residues and pair them differently, which set overlap scores as perfect
+    agreement and this does not.
+    """
+    n_persistent_contacts: int | None = None
+    """Residue pairs in contact in *every* model compared."""
+    n_union_contacts: int | None = None
+    """Residue pairs in contact in at least one model."""
     n_hbonds: int | None = None
     """Left ``None`` on purpose: see `unavailable`."""
 

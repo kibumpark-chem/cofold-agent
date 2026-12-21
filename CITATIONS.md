@@ -116,6 +116,21 @@ AlphaFold-Multimer." *bioRxiv*.
 > `lis_analysis_colabfold.py`** (clone fetched 2026-12-18): 150 chain pairs
 > agree to floating-point epsilon, with no LIA/cLIA count mismatches.
 
+**Contact persistence (`avg_n_models`)** — the mean, over every inter-chain
+residue pair seen in any model, of the fraction of models in which it recurs.
+Reimplemented in `scoring/consensus.py`.
+[anjali-nelliat/AlphaORACLE](https://github.com/anjali-nelliat/AlphaORACLE)
+(`src/alphaoracle/utils/analyze_contacts.py`)
+
+> AlphaORACLE is a classifier for true positives in AlphaFold-Multimer screens.
+> Only this one structural feature is adopted here; its graph-attention
+> embeddings over curated yeast and human interaction networks are prior
+> knowledge of the interactome, which would be circular evidence for whether a
+> predicted interface is real. `scoring/consensus.py` is **numerically
+> cross-checked against AlphaORACLE's own `AvgModelsPDB`** (clone fetched
+> 2026-12-20): agreement to 1e-12 on models that disagree, and exactly 1.0 on
+> identical models.
+
 **PI-score** — physics-based interface assessment; an optional plug-in.
 Malhotra S. *et al.* (2021) "Assessment of protein–protein interfaces in
 cryo-EM derived assemblies." *Nature Communications*.

@@ -23,7 +23,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..errors import InvalidInputError
+from ..errors import CofoldError, InvalidInputError
 from ..scoring.aggregate import (
     GlobalScores,
     PairScores,
@@ -33,6 +33,7 @@ from ..scoring.aggregate import (
     resolve_cutoffs,
 )
 from ..scoring.confidences import read_confidences, read_summary
+from ..scoring.consensus import contact_persistence
 from ..scoring.dockq import compute_dockq, dockq_available
 from ..scoring.ipsae import DEFAULT_MIN_D0, compute_ipsae
 from ..scoring.lis import DEFAULT_CONTACT_ANGSTROM, DEFAULT_LIS_CUTOFF, compute_lis
@@ -58,6 +59,13 @@ class ScoreIn(BaseModel):
     chain_map: dict[str, str] | None = None
     residue_maps: dict[str, list[int]] | None = None
     """From ``cache_and_slice_features``: report interface residues in parent numbering."""
+    models: tuple[Path, ...] = ()
+    """Further structures of the same complex, for cross-model contact persistence.
+
+    One model per seed, not per sample: five samples from one seed are not five
+    independent observations. Empty leaves the metric unavailable rather than
+    reporting the 1.0 a single model would trivially give.
+    """
 
     predictor: Predictor = "af3"
     pae_cutoff: float | None = None
@@ -127,6 +135,16 @@ def score_complex_interface(payload: ScoreIn, context: ToolContext) -> ScoreRepo
     if confidences is not None:
         token_atoms = structure.map_tokens(confidences.token_chain_ids, confidences.token_res_ids)
 
+    model_structures = []
+    model_unavailable = ""
+    for candidate in payload.models:
+        try:
+            model_structures.append(parse_cif(context.workspace.resolve_readable(candidate)))
+        except CofoldError as exc:
+            model_unavailable = f"contact_persistence: {exc.message}"
+            model_structures = []
+            break
+
     dockq_ok, dockq_impl = dockq_available()
     scored: list[PairScores] = []
     for chain_a, chain_b in pairs:
@@ -143,6 +161,8 @@ def score_complex_interface(payload: ScoreIn, context: ToolContext) -> ScoreRepo
                 dist_cutoff=dist_cutoff,
                 reference=reference_path,
                 token_atoms=token_atoms,
+                model_structures=model_structures,
+                model_unavailable=model_unavailable,
             )
         )
 
@@ -213,6 +233,8 @@ def _score_pair(
     chain_b: str,
     pae_cutoff: float,
     dist_cutoff: float,
+    model_structures=(),
+    model_unavailable: str = "",
     reference: Path | None,
     token_atoms,
 ) -> PairScores:
@@ -383,6 +405,28 @@ def _score_pair(
             )
         else:
             unavailable.append(f"dockq, irmsd, lrmsd, fnat: {result.reason}")
+
+    # Cross-model agreement about which residues touch which. Measured, never
+    # gated on here: changing an acceptance rule is a separate decision.
+    if model_unavailable:
+        unavailable.append(model_unavailable)
+    elif model_structures:
+        agreement = contact_persistence(
+            list(model_structures), chain_a, chain_b, cutoff=payload.contact_angstrom
+        )
+        if agreement.available:
+            values.update(
+                contact_persistence=round(agreement.persistence, 6),
+                n_persistent_contacts=agreement.n_core_contacts,
+                n_union_contacts=agreement.n_unique_contacts,
+            )
+        else:
+            unavailable.append(f"contact_persistence: {agreement.reason}")
+    else:
+        unavailable.append(
+            "contact_persistence: no further models were given, and one model "
+            "would score 1.0 by construction"
+        )
 
     return PairScores(**values, flags=tuple(dict.fromkeys(flags)), unavailable=tuple(unavailable))
 

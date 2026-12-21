@@ -596,7 +596,25 @@ class LiveExecutor:
             directory / f"{name}_summary_confidences.json",
             chain_ids=chain_ids,
             residue_maps=residue_maps,
+            models=self._seed_models(name),
         )
+
+    def _seed_models(self, name: str) -> list[Path]:
+        """One model per seed, for cross-model contact persistence.
+
+        The best-ranked sample of each seed, the same set the consensus gate
+        sees: samples within a seed share a trajectory and agreeing is not
+        evidence.
+        """
+        models = []
+        for seed, sample in self._best_sample_per_seed(name):
+            stem = f"{name}_seed-{seed}_sample-{sample}"
+            candidate = (
+                self._prediction_dir(name) / f"seed-{seed}_sample-{sample}" / f"{stem}_model.cif"
+            )
+            if candidate.is_file():
+                models.append(candidate)
+        return models
 
     def _score_structure(
         self,
@@ -606,10 +624,13 @@ class LiveExecutor:
         *,
         chain_ids: dict[str, str],
         residue_maps: dict[str, list[int]] | None = None,
+        models: list[Path] | None = None,
     ) -> ScoreReport | None:
         if not structure.is_file():
             return None
         payload: dict[str, Any] = {"structure": str(structure), "compute_physics": True}
+        if models:
+            payload["models"] = [str(path) for path in models]
         if confidences and confidences.is_file():
             payload["confidences"] = str(confidences)
         if summary and summary.is_file():

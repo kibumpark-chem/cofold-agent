@@ -424,3 +424,116 @@ def test_dockq_says_why_when_it_writes_no_report(tmp_path, monkeypatch):
     assert not result.available
     assert "no readable JSON report" in result.reason
     assert "banner only" in result.reason, "the reason carries what it did print"
+
+
+_CIF_HEADER = [
+    "data_x",
+    "#",
+    "loop_",
+    "_atom_site.group_PDB",
+    "_atom_site.id",
+    "_atom_site.type_symbol",
+    "_atom_site.label_atom_id",
+    "_atom_site.label_alt_id",
+    "_atom_site.label_comp_id",
+    "_atom_site.label_asym_id",
+    "_atom_site.label_entity_id",
+    "_atom_site.label_seq_id",
+    "_atom_site.pdbx_PDB_ins_code",
+    "_atom_site.Cartn_x",
+    "_atom_site.Cartn_y",
+    "_atom_site.Cartn_z",
+    "_atom_site.occupancy",
+    "_atom_site.B_iso_or_equiv",
+    "_atom_site.auth_seq_id",
+    "_atom_site.auth_asym_id",
+    "_atom_site.pdbx_PDB_model_num",
+]
+
+
+def _write_two_chain_cif(path: Path, b_offset: float) -> Path:
+    """Chain A fixed, chain B slid along x by ``b_offset``."""
+    rows = []
+    serial = 1
+    for chain, residues, base in (("A", 3, 0.0), ("B", 3, 5.0 + b_offset)):
+        for residue in range(1, residues + 1):
+            x = base + residue * 3.0
+            rows.append(
+                f"ATOM {serial} C CA . ALA {chain} 1 {residue} ? "
+                f"{x:.3f} 0.000 0.000 1.00 80.00 {residue} {chain} 1"
+            )
+            serial += 1
+    path.write_text("\n".join([*_CIF_HEADER, *rows, "#"]) + "\n")
+    return path
+
+
+def test_contact_persistence_is_measured_across_the_models_given(tmp_path, context):
+    # AlphaORACLE's avg_n_models, over the per-seed models the executor already
+    # enumerates. Orthogonal to the multi-seed Jaccard gate: that compares
+    # interface residue *sets*, this compares which residues pair with which,
+    # so a shifted register scores 1.0 there and less here.
+    from cofold_agent.scoring.consensus import contact_persistence
+    from cofold_agent.structure.cif import parse_cif
+
+    main = _write_two_chain_cif(tmp_path / "m.cif", 0.0)
+    shifted = _write_two_chain_cif(tmp_path / "s.cif", 4.0)
+    local = ToolContext(
+        workspace=Workspace(tmp_path), run_mode=context.run_mode, config=context.config
+    )
+
+    result = run_tool(
+        "score_complex_interface",
+        {
+            "structure": str(main),
+            "models": [str(main), str(shifted)],
+            "chain_pairs": [["A", "B"]],
+            "compute_physics": False,
+        },
+        local,
+    )
+    assert result.ok, result.error
+    pair = result.data.pairs[0]
+    expected = contact_persistence([parse_cif(main), parse_cif(shifted)], "A", "B")
+    assert pair.contact_persistence == pytest.approx(round(expected.persistence, 6))
+    assert pair.n_union_contacts == expected.n_unique_contacts
+    assert pair.n_persistent_contacts == expected.n_core_contacts
+    assert 0.0 < pair.contact_persistence < 1.0, "the models disagree, so it is neither"
+
+
+def test_identical_models_give_full_contact_persistence(tmp_path, context):
+    main = _write_two_chain_cif(tmp_path / "m.cif", 0.0)
+    local = ToolContext(
+        workspace=Workspace(tmp_path), run_mode=context.run_mode, config=context.config
+    )
+    result = run_tool(
+        "score_complex_interface",
+        {
+            "structure": str(main),
+            "models": [str(main), str(main), str(main)],
+            "chain_pairs": [["A", "B"]],
+            "compute_physics": False,
+        },
+        local,
+    )
+    assert result.ok, result.error
+    pair = result.data.pairs[0]
+    assert pair.contact_persistence == pytest.approx(1.0)
+    assert pair.n_persistent_contacts == pair.n_union_contacts
+
+
+def test_one_model_leaves_contact_persistence_unavailable_with_a_reason(tmp_path, context):
+    # A single model agrees with itself perfectly. Reporting 1.0 would be a
+    # number that looks like evidence and is not.
+    main = _write_two_chain_cif(tmp_path / "m.cif", 0.0)
+    local = ToolContext(
+        workspace=Workspace(tmp_path), run_mode=context.run_mode, config=context.config
+    )
+    result = run_tool(
+        "score_complex_interface",
+        {"structure": str(main), "chain_pairs": [["A", "B"]], "compute_physics": False},
+        local,
+    )
+    assert result.ok, result.error
+    pair = result.data.pairs[0]
+    assert pair.contact_persistence is None
+    assert any("contact_persistence" in reason for reason in pair.unavailable)

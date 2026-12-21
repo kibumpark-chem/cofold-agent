@@ -372,3 +372,131 @@ def _two_chain_pair(tmp_path: Path, *, displacement: float) -> tuple[Path, Path]
     rng = np.random.default_rng(3)
     reference.write_text("\n".join(header + rows(displacement)) + "\n#\n")
     return model, reference
+
+
+# ------------------------------------------------- AlphaORACLE: avg_n_models
+def _alphaoracle_analyzer():
+    """AlphaORACLE's own contact analyser, or a skip.
+
+        git clone https://github.com/anjali-nelliat/AlphaORACLE /tmp/AlphaORACLE
+        COFOLD_ALPHAORACLE_DIR=/tmp/AlphaORACLE .venv/bin/pytest -m needs_upstream
+
+    Its module imports a sibling by bare name, so the utils directory has to be
+    on the path rather than the package root.
+    """
+    root = os.environ.get("COFOLD_ALPHAORACLE_DIR")
+    if not root:
+        pytest.skip("set COFOLD_ALPHAORACLE_DIR to a clone of anjali-nelliat/AlphaORACLE")
+    utils = Path(root) / "src" / "alphaoracle" / "utils"
+    if not (utils / "analyze_contacts.py").is_file():
+        pytest.skip(f"no analyze_contacts.py under {utils}")
+    import sys
+
+    sys.path.insert(0, str(utils))
+    try:
+        from analyze_contacts import AvgModelsPDB  # noqa: PLC0415
+    except Exception as exc:  # noqa: BLE001 - biopython may be absent
+        pytest.skip(f"cannot import AlphaORACLE's analyser: {exc}")
+    return AvgModelsPDB
+
+
+def _write_pdb(path, residues) -> None:
+    """A minimal PDB with chains B and C, which is what AlphaORACLE reads."""
+    lines = []
+    serial = 1
+    for chain, resid, (x, y, z) in residues:
+        lines.append(
+            f"ATOM  {serial:>5d}  CA  ALA {chain}{resid:>4d}    "
+            f"{x:>8.3f}{y:>8.3f}{z:>8.3f}  1.00  0.00           C"
+        )
+        serial += 1
+    lines.append("END")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def _as_structure(residues):
+    """The same coordinates as a cofold `Structure`."""
+    import numpy as np  # noqa: PLC0415
+
+    from cofold_agent.structure.cif import Structure  # noqa: PLC0415
+
+    return Structure(
+        coords=np.array([xyz for _, _, xyz in residues], dtype=float),
+        chain_ids=np.array([c for c, _, _ in residues]),
+        res_ids=np.array([r for _, r, _ in residues]),
+        res_names=np.array(["ALA"] * len(residues)),
+        atom_names=np.array(["CA"] * len(residues)),
+        elements=np.array(["C"] * len(residues)),
+        b_factors=np.zeros(len(residues)),
+    )
+
+
+def test_contact_persistence_matches_alphaoracle_avg_n_models(tmp_path):
+    # AlphaORACLE's `avg_n_models`: the mean over every inter-chain residue
+    # pair seen in any model of the fraction of models containing it.
+    from cofold_agent.scoring.consensus import contact_persistence
+
+    analyzer_cls = _alphaoracle_analyzer()
+
+    # Three models that disagree, so the metric is strictly between 0 and 1 and
+    # a sign error or an off-by-one in the denominator would show.
+    models = [
+        [
+            ("B", 1, (0.0, 0.0, 0.0)),
+            ("B", 2, (3.0, 0.0, 0.0)),
+            ("C", 1, (5.0, 0.0, 0.0)),
+            ("C", 2, (20.0, 0.0, 0.0)),
+        ],
+        [
+            ("B", 1, (0.0, 0.0, 0.0)),
+            ("B", 2, (3.0, 0.0, 0.0)),
+            ("C", 1, (5.0, 0.0, 0.0)),
+            ("C", 2, (9.0, 0.0, 0.0)),
+        ],
+        [
+            ("B", 1, (0.0, 0.0, 0.0)),
+            ("B", 2, (3.0, 0.0, 0.0)),
+            ("C", 1, (40.0, 0.0, 0.0)),
+            ("C", 2, (41.0, 0.0, 0.0)),
+        ],
+    ]
+    paths = []
+    for index, residues in enumerate(models):
+        path = tmp_path / f"ranked_{index}.pdb"
+        _write_pdb(path, residues)
+        paths.append(str(path))
+
+    analyzer = analyzer_cls(distance_cutoff=8.0, pdb_indices=list(range(len(models))))
+    _, _, upstream_unique, upstream_metric = analyzer.analyze_contacts_across_structures(paths)
+
+    ours = contact_persistence([_as_structure(m) for m in models], "B", "C", cutoff=8.0)
+
+    assert ours.n_unique_contacts == upstream_unique
+    assert ours.persistence == pytest.approx(upstream_metric, abs=1e-12)
+
+
+def test_contact_persistence_matches_alphaoracle_on_identical_models(tmp_path):
+    # The degenerate case worth pinning: identical models must give exactly 1.0
+    # in both implementations, not 1.0 +/- a rounding error.
+    from cofold_agent.scoring.consensus import contact_persistence
+
+    analyzer_cls = _alphaoracle_analyzer()
+    residues = [
+        ("B", 1, (0.0, 0.0, 0.0)),
+        ("B", 2, (3.0, 0.0, 0.0)),
+        ("C", 1, (5.0, 0.0, 0.0)),
+        ("C", 2, (7.5, 0.0, 0.0)),
+    ]
+    paths = []
+    for index in range(4):
+        path = tmp_path / f"ranked_{index}.pdb"
+        _write_pdb(path, residues)
+        paths.append(str(path))
+
+    analyzer = analyzer_cls(distance_cutoff=8.0, pdb_indices=list(range(4)))
+    _, _, upstream_unique, upstream_metric = analyzer.analyze_contacts_across_structures(paths)
+    ours = contact_persistence([_as_structure(residues)] * 4, "B", "C", cutoff=8.0)
+
+    assert upstream_metric == pytest.approx(1.0)
+    assert ours.persistence == pytest.approx(upstream_metric, abs=1e-12)
+    assert ours.n_unique_contacts == upstream_unique
