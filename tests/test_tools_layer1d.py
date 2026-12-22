@@ -608,6 +608,17 @@ def test_two_interventions_on_one_target_stay_distinguishable():
     assert trimmed.startswith("hba_male-trim_tails-")
 
 
+def context_with(repo):
+    """A cluster config pointing orthopair_repo at a throwaway checkout."""
+    from cofold_agent.config import AgentPolicy, ClusterConfig, ClusterPaths, SchedulerPolicy
+
+    return ClusterConfig(
+        paths=ClusterPaths(orthopair_repo=repo),
+        scheduler=SchedulerPolicy(),
+        agent=AgentPolicy(),
+    )
+
+
 # ================================ OrthoPairMSA: what the probe has to catch
 def test_the_dependency_probe_checks_python_packages_not_just_programs(tmp_path, monkeypatch):
     # The first live ortholog curation got past this probe and then died inside
@@ -663,3 +674,73 @@ def test_an_unrunnable_interpreter_is_reported_rather_than_assumed_fine(tmp_path
         repo, interpreter=tmp_path / "no" / "such" / "python"
     )
     assert any("cannot run" in m for m in missing)
+
+
+def test_every_phylomsa_step_is_handed_the_same_file_stem(tmp_path, monkeypatch):
+    # The bug this pins cost two live sweeps. `get_data.py` writes
+    # `{uniprot_id}_interpro.tsv`; the next step was handed the chain *label*
+    # and looked for `{label}_interpro.tsv`. With a label set -- which the
+    # executor always sets -- the two steps looked past each other and
+    # ortholog curation never produced an alignment.
+    import subprocess
+
+    from cofold_agent.tools import orthopair_msa
+
+    repo = tmp_path / "OrthoPairMSA"
+    (repo / "src" / "phylomsa").mkdir(parents=True)
+    (repo / "scripts").mkdir()
+    workspace = Workspace(tmp_path / "work", [repo])
+    workspace.root.mkdir(parents=True, exist_ok=True)
+    local = ToolContext(workspace=workspace, run_mode=RunMode.DRY_RUN, config=context_with(repo))
+
+    monkeypatch.setattr(orthopair_msa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(orthopair_msa, "REQUIRED_MODULES", ())
+    seen: list[list[str]] = []
+
+    def fake_run(argv, **kwargs):
+        argv = [str(a) for a in argv]
+        seen.append(argv)
+        # Let get_data through so the next step is actually reached; stop at
+        # create_filtered_fasta, which is where the mismatch used to surface.
+        failed = any("create_filtered_fasta.py" in part for part in argv)
+        return subprocess.CompletedProcess(
+            argv, 1 if failed else 0, stdout="", stderr="stopped by the test"
+        )
+
+    monkeypatch.setattr(orthopair_msa.subprocess, "run", fake_run)
+    monkeypatch.setattr(orthopair_msa, "_run", lambda argv, *a, **k: fake_run(argv))
+
+    run_tool(
+        "run_orthopair_msa",
+        {
+            "chain_a": {"uniprot_id": "Q03195", "label": "RLI1", "sequence": QUERY},
+            "chain_b": {"uniprot_id": "P25355", "label": "CTR86", "sequence": QUERY},
+            "out_dir": "ortho",
+        },
+        local,
+    )
+
+    get_data = next(a for a in seen if any("get_data.py" in part for part in a))
+    assert "Q03195" in get_data, "get_data is called with the accession"
+    assert "RLI1" not in get_data
+
+    argv = next(a for a in seen if any("create_filtered_fasta.py" in part for part in a))
+    assert argv[argv.index("--protein1_id") + 1] == "Q03195", (
+        "the step that reads get_data's files must be given the same identifier"
+    )
+    assert argv[argv.index("--protein2_id") + 1] == "P25355"
+    assert "RLI1" not in argv and "CTR86" not in argv, "labels never name a file"
+
+
+def test_the_file_stem_is_the_accession_and_the_name_is_the_label():
+    from cofold_agent.tools.orthopair_msa import ProteinInput
+
+    labelled = ProteinInput(uniprot_id="Q03195", label="RLI1", sequence="MA")
+    assert labelled.stem == "Q03195", "files are named after the accession"
+    assert labelled.name == "RLI1", "people and a3m keys use the label"
+
+    bare = ProteinInput(uniprot_id="P25355", sequence="MA")
+    assert bare.stem == bare.name == "P25355"
+
+    no_accession = ProteinInput(label="CUSTOM", sequence="MA", interpro_ids=("IPR000001",))
+    assert no_accession.stem == "CUSTOM", "without an accession the label has to serve"

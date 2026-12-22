@@ -82,7 +82,24 @@ class ProteinInput(BaseModel):
 
     @property
     def name(self) -> str:
+        """What a reader calls this chain: its label, else its accession."""
         return self.label or self.uniprot_id or "chain"
+
+    @property
+    def stem(self) -> str:
+        """The identifier ``phylomsa`` names its files after.
+
+        ``get_data.py`` writes ``{uniprot_id}_interpro.tsv`` and the later
+        steps read ``{protein_id}_interpro.tsv`` and write
+        ``{protein_id}_paired_cdhit.fasta``, so every step has to be handed the
+        *same* identifier or they look past each other's output. Passing the
+        accession to one and the label to another is why ortholog curation
+        never produced an alignment in a live run: ``get_data`` wrote
+        ``Q03195_interpro.tsv`` and the next step asked for
+        ``RLI1_interpro.tsv``. The label stays a display name and never names a
+        file.
+        """
+        return self.uniprot_id or self.label or "chain"
 
 
 class OrthoPairIn(BaseModel):
@@ -218,6 +235,9 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
     env["PYTHONPATH"] = os.pathsep.join([str(repo), env.get("PYTHONPATH", "")]).rstrip(os.pathsep)
 
     labels = (payload.chain_a.name, payload.chain_b.name)
+    # One stem per chain, used for every file phylomsa reads or writes, keyed
+    # by the label the caller and the returned alignments use.
+    stems = {payload.chain_a.name: payload.chain_a.stem, payload.chain_b.name: payload.chain_b.stem}
     warnings: list[str] = []
     stdout: list[str] = []
     import sys
@@ -226,14 +246,14 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
     for chain in (payload.chain_a, payload.chain_b):
         if chain.fasta_path is not None:
             source = context.workspace.resolve_readable(chain.fasta_path)
-            (out_dir / f"{chain.name}_interpro.fasta").write_text(source.read_text())
+            (out_dir / f"{chain.stem}_interpro.fasta").write_text(source.read_text())
             warnings.append(f"{chain.name}: used the supplied ortholog FASTA; no database fetch")
             continue
         argv = [
             str(interpreter or sys.executable),
             "get_data.py",
             "--uniprot_id",
-            chain.uniprot_id or chain.name,
+            chain.stem,
             "--output_dir",
             str(out_dir),
             "--source",
@@ -252,7 +272,7 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
 
     # 2) species pairing and redundancy filtering
     sequences = {
-        chain.name: chain.sequence or _read_query(out_dir / f"{chain.name}.fasta")
+        chain.name: chain.sequence or _read_query(out_dir / f"{chain.stem}.fasta")
         for chain in (payload.chain_a, payload.chain_b)
     }
     completed = _run(
@@ -260,11 +280,11 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
             str(interpreter or sys.executable),
             "create_filtered_fasta.py",
             "--protein1_id",
-            labels[0],
+            stems[labels[0]],
             "--protein1_seq",
             sequences[labels[0]],
             "--protein2_id",
-            labels[1],
+            stems[labels[1]],
             "--protein2_seq",
             sequences[labels[1]],
             "--output_dir",
@@ -287,10 +307,13 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
     # 3) align each chain and convert to a3m
     alignments: dict[str, A3mMsa] = {}
     for label in labels:
-        paired = out_dir / f"{label}_paired_cdhit.fasta"
+        stem = stems[label]
+        paired = out_dir / f"{stem}_paired_cdhit.fasta"
         if not paired.is_file():
-            raise ExternalToolError(f"no paired FASTA produced for {label}", chain=label)
-        aligned = out_dir / f"{label}_aligned.fasta"
+            raise ExternalToolError(
+                f"no paired FASTA produced for {label} ({stem})", chain=label, stem=stem
+            )
+        aligned = out_dir / f"{stem}_aligned.fasta"
         with aligned.open("w") as handle:
             mafft = subprocess.run(
                 ["mafft", "--auto", str(paired)],
@@ -302,7 +325,7 @@ def run_orthopair_msa(payload: OrthoPairIn, context: ToolContext) -> OrthoPairOu
             )
         if mafft.returncode != 0:
             raise ExternalToolError(f"mafft failed for {label}: {mafft.stderr[-400:]}")
-        a3m = out_dir / f"{label}_aligned.a3m"
+        a3m = out_dir / f"{stem}_aligned.a3m"
         reformat = _run(
             [
                 "perl",

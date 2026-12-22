@@ -63,6 +63,36 @@ schema rather than silently absent.
 
 ---
 
+## 1b · `alphafold3-from-fasta`: let a caller exclude a node
+
+`sbatch --exclude=NODE` has no route through `af3`. That matters because a
+single bad node is not a rare event and Slurm will keep scheduling onto it:
+nine consecutive GPU jobs of ours landed on one GPU host and every one died in
+under twenty seconds with
+
+```
+XlaRuntimeError: INTERNAL: no supported devices found for platform CUDA
+unable to create StreamExecutor for CUDA:0: CUDA_ERROR_UNKNOWN
+```
+
+The node reported four healthy GPUs and an available state throughout, so
+nothing in Slurm's own view marked it as unusable. The only remedies open to a
+caller were to change tier — which changes the partition, the token ceiling and
+the QOS job limit all at once — or to wait for an administrator to drain it.
+
+A per-tier `extra_sbatch` already exists in the site config, so the smallest
+change is a CLI passthrough that appends to it, e.g.
+
+```
+af3 run.json --gpu full --sbatch-extra "--exclude=NODENAME"
+```
+
+This is deliberately *not* worked around in cofold-agent. Threading an
+`--exclude` through the tool layer would put scheduler-topology detail into a
+scientific API, and the knob belongs with the thing that owns submission.
+
+---
+
 ## 2 · `OrthoPairMSA`: state the MSA slot, and check the row-alignment invariant
 
 Two small additions to `generate_paired_msa.sh` / `generate_inputs.py`.

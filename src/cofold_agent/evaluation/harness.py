@@ -63,6 +63,18 @@ class RunRecord:
         return self.accepted and not self.expected_interaction
 
     @property
+    def attempt_failures(self) -> list[tuple[int, str, str]]:
+        """``(index, action, error)`` for every attempt that failed.
+
+        Not just the last one. A condition that walks a fixed plan can fail
+        attempt 3 on a missing dependency and attempt 4 on a dead GPU, and
+        reporting only the final error hides the half that was diagnostic --
+        which is exactly what happened to ortholog curation, whose real error
+        sat behind a node failure for a day.
+        """
+        return [(a.index, a.action_kind, a.error) for a in self.outcome.attempts if a.error]
+
+    @property
     def failure(self) -> str:
         """Why this run produced nothing, or an empty string if it ran.
 

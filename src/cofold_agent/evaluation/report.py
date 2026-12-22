@@ -60,6 +60,7 @@ CSV_COLUMNS = (
     "schema_validity",
     "stop_reason",
     "error",
+    "attempt_errors",
 )
 
 
@@ -74,6 +75,13 @@ def stamp_for(result: HarnessResult) -> str:
 
 def _fmt(value: float | None, places: int = 3) -> str:
     return UNAVAILABLE if value is None else f"{value:.{places}f}"
+
+
+def _attempt_errors(record: RunRecord) -> str:
+    """Every failed attempt on one line: ``3 curate_orthologs: ... | 4 ...``."""
+    return " | ".join(
+        f"{index} {action}: {error}" for index, action, error in record.attempt_failures
+    )
 
 
 def _int(value: int | None) -> str:
@@ -189,6 +197,7 @@ def to_csv(result: HarnessResult) -> str:
                 _pct(record.reliability.schema_validity),
                 record.outcome.stop_reason,
                 record.failure,
+                _attempt_errors(record),
             ]
         )
     return buffer.getvalue()
@@ -323,6 +332,27 @@ def to_markdown(result: HarnessResult) -> str:
         for record in failed:
             reason = record.failure.replace("|", "\\|")
             lines.append(f"| `{record.condition}` | {record.target} | {reason} |")
+
+        multi = [record for record in failed if len(record.attempt_failures) > 1]
+        if multi:
+            lines += [
+                "",
+                "### Every failed attempt",
+                "",
+                "A condition that walks several actions can fail each one"
+                " differently, and the last error is not always the"
+                " interesting one.",
+                "",
+                "| Condition | Target | Attempt | Action | Error |",
+                "|---|---|---|---|---|",
+            ]
+            for record in multi:
+                for index, action, error in record.attempt_failures:
+                    safe = error.replace("|", "\\|")
+                    lines.append(
+                        f"| `{record.condition}` | {record.target} | {index} |"
+                        f" `{action}` | {safe} |"
+                    )
 
     missing = accuracy_for(result.records).unavailable
     if missing:

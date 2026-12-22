@@ -604,12 +604,57 @@ async def test_a_failure_reaches_both_the_csv_and_the_report(manifest, context):
     )
 
     rows = list(csv.reader(io.StringIO(to_csv(result))))
-    assert rows[0][-1] == "error"
-    assert "mafft is not on PATH" in rows[1][-1]
+    header, row = rows[0], rows[1]
+    assert "error" in header and "attempt_errors" in header
+    assert "mafft is not on PATH" in row[header.index("error")]
 
     markdown = to_markdown(result)
     assert "## Runs that failed" in markdown
     assert "mafft is not on PATH" in markdown
+
+
+async def test_every_failed_attempt_is_reported_not_only_the_last(manifest, context):
+    # The pilot case, exactly: a fixed-plan condition failed attempt 3 on a
+    # missing dependency and attempt 4 on a dead GPU node, and only attempt 4
+    # reached the report -- so the diagnostic half was invisible for a day.
+    # The heuristic walks four fixed rules. Rule 3 is ortholog curation and
+    # rule 4 is a trimmed re-run, and in the pilot they failed for unrelated
+    # reasons.
+    errors = {
+        "curate_orthologs": "MISSING_DEPENDENCY: mafft is not on PATH",
+        "trim_tails": "GPU_ERROR: no supported devices found for platform CUDA",
+    }
+
+    def two_different_failures(action, state, ctx):
+        return ExecutionResult(error=errors.get(action.kind, "nothing scored"))
+
+    settings = HarnessSettings(
+        mode=RunMode.REPLAY,
+        conditions=(ConditionName.HEURISTIC,),
+        budget=Budget(max_iterations=4),
+        cassette_dir=DEFAULT_FIXTURES,
+        target_ids=("lysozyme_groes",),
+    )
+    result = await run_harness(
+        settings=settings, context=context, manifest=manifest, executor=two_different_failures
+    )
+    record = result.records[0]
+
+    failures = record.attempt_failures
+    assert len(failures) == 4, "every attempt failed and every one must be recorded"
+    by_action = {action: error for _, action, error in failures}
+    assert "mafft" in by_action["curate_orthologs"]
+    assert "CUDA" in by_action["trim_tails"]
+    assert failures[-1][1] == "trim_tails", "the last attempt is still last"
+
+    rows = list(csv.reader(io.StringIO(to_csv(result))))
+    header, row = rows[0], rows[1]
+    cell = row[header.index("attempt_errors")]
+    assert "mafft" in cell and "CUDA" in cell, "the CSV carries both, not just the last"
+
+    markdown = to_markdown(result)
+    assert "### Every failed attempt" in markdown
+    assert "mafft" in markdown and "CUDA" in markdown
 
 
 async def test_a_report_with_no_failures_has_no_failures_section(manifest, context):
